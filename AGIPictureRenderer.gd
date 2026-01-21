@@ -206,10 +206,34 @@ func draw_relative_lines(index: int) -> int:
 
 func draw_pixel(x: int, y: int, col: Color):
 	if visual_enabled:
-		var sx = x * scaler
-		var sy = y * scaler
-		if sx >= 0 and sx < image.get_width() and sy >= 0 and sy < image.get_height():
-			image.set_pixel(sx, sy, col)
+		_fill_rect_safe(x * scaler, y * scaler, scaler, scaler, col)
+
+func _fill_rect_safe(x: int, y: int, w: int, h: int, col: Color):
+	var img_w = image.get_width()
+	var img_h = image.get_height()
+	
+	if x >= img_w or y >= img_h: return
+	if x + w <= 0 or y + h <= 0: return
+	
+	var rx = x
+	var ry = y
+	var rw = w
+	var rh = h
+	
+	if rx < 0:
+		rw += rx
+		rx = 0
+	if ry < 0:
+		rh += ry
+		ry = 0
+	
+	if rx + rw > img_w:
+		rw = img_w - rx
+	if ry + rh > img_h:
+		rh = img_h - ry
+		
+	if rw > 0 and rh > 0:
+		image.fill_rect(Rect2i(rx, ry, rw, rh), col)
 
 func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	if not visual_enabled: return
@@ -229,12 +253,14 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	
 	# Handle straight lines separately for performance
 	if x0 == x1: # Vertical line
-		for y in range(min(y0, y1), max(y0, y1) + 1):
-			image.set_pixel(x0, y, col)
+		var y_start = min(y0, y1)
+		var y_end = max(y0, y1)
+		_fill_rect_safe(x0, y_start, scaler, y_end - y_start + scaler, col)
 		return
 	if y0 == y1: # Horizontal line
-		for x in range(min(x0, x1), max(x0, x1) + 1):
-			image.set_pixel(x, y0, col)
+		var x_start = min(x0, x1)
+		var x_end = max(x0, x1)
+		_fill_rect_safe(x_start, y0, x_end - x_start + scaler, scaler, col)
 		return
 
 	var dx = abs(x1 - x0)
@@ -244,7 +270,7 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	var err = dx - dy
 	
 	while true:
-		image.set_pixel(x0, y0, col)
+		_fill_rect_safe(x0, y0, scaler, scaler, col)
 		if x0 == x1 and y0 == y1:
 			break
 		var e2 = 2 * err
