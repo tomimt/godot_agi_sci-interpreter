@@ -26,13 +26,19 @@ func setup_ui():
 	scale_opt.add_item("Original")
 	scale_opt.add_item("2x Scaler")
 	scale_opt.add_item("4x Scaler")
+	scale_opt.selected = 0
+	
+	if has_node("Renderer"):
+		$Renderer.auto_scaling = false
+		$Renderer.scaler = 1
+	
 	scale_opt.item_selected.connect(func(idx):
-		var s = [1, 2, 4][idx]
 		if has_node("Renderer"):
-			if $Renderer.scaler != s:
-				$Renderer.scaler = s
-				if not $Renderer.drawing_commands.is_empty():
-					$Renderer.set_data($Renderer.drawing_commands)
+			$Renderer.auto_scaling = false
+			$Renderer.scaler = [1, 2, 4][idx]
+			
+			if not $Renderer.drawing_commands.is_empty():
+				$Renderer.set_data($Renderer.drawing_commands)
 	)
 	canvas.add_child(scale_opt)
 	

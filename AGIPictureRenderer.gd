@@ -5,10 +5,14 @@ var image: Image
 var current_color = Color.BLACK
 var visual_enabled = true
 var scaler: int = 1
+var force_low_resolution: bool = false
+var auto_scaling: bool = false
 
 const WIDTH = 160
-const HEIGHT = 200
+const HEIGHT = 200 # Actually 168 in AGI, but many resources use more. 200 is safer.
 var current_render_id = 0
+
+# --- Refactored Code ---
 
 func set_data(data: PackedByteArray):
 	print("[Renderer] set_data() called with %d bytes" % data.size())
@@ -22,36 +26,29 @@ func set_data(data: PackedByteArray):
 	print("[Renderer] render_image() completed successfully")
 
 func render_image(render_id: int):
-	# Initialize image
-	print("[render] Starting render_image()")
 	var start_time = Time.get_ticks_msec()
 	
-	print("[render] Creating image...")
-	image = Image.create(WIDTH * scaler, HEIGHT * scaler, false, Image.FORMAT_RGBA8)
-	print("[render] Filling with white...")
-	image.fill(Color.WHITE)
-	print("[render] Image initialized successfully")
+	# Calculate scaler based on the viewport size to render at higher resolution
+	var window_size = get_viewport().get_visible_rect().size
 	
-	# DEBUG: Sample the first few pixels to verify they're white
-	var sample_pixel = image.get_pixel(0, 0)
-	print("[render] Canvas ready")
+	if force_low_resolution:
+		scaler = 1
+	elif auto_scaling:
+		scaler = max(1, int(max(window_size.x / WIDTH, window_size.y / HEIGHT)))
+	
+	# Create a scaled-resolution image based on the scaler.
+	image = Image.create(WIDTH * scaler, HEIGHT * scaler, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
 	
 	var i = 0
 	visual_enabled = true 
 	current_color = Color.BLACK
+	# TODO: Add priority screen handling
 	
-	# Emergency stop: if data is empty
 	if drawing_commands.size() == 0:
-		print("[render] No commands, returning")
 		return
 
-	var cmd_count = 0
-	var fill_count = 0
-	var max_commands = 1000  # Safeguard against infinite loops
-
-	print("[render] Processing %d bytes of commands..." % drawing_commands.size())
-	var last_print_time = Time.get_ticks_msec()
-	while i < drawing_commands.size() and cmd_count < max_commands:
+	while i < drawing_commands.size():
 		if render_id != current_render_id:
 			print("[render] Aborted (new data arrived)")
 			return
@@ -59,143 +56,187 @@ func render_image(render_id: int):
 		var byte_val = drawing_commands[i]
 		i += 1
 		
-		# Progress update
-		if Time.get_ticks_msec() - last_print_time > 100:
-			print("[render] Progress: %d/%d bytes, %d commands" % [i, drawing_commands.size(), cmd_count])
-			last_print_time = Time.get_ticks_msec()
-		
-		if byte_val == 0xFF: 
+		if byte_val == 0xFF: # End of picture data
 			break
 		if byte_val < 0xF0: continue
 
-		cmd_count += 1
-		
 		match byte_val:
 			0xF0: # Set Visual Color
 				if i < drawing_commands.size():
 					current_color = get_agi_color(drawing_commands[i])
 					visual_enabled = true
 					i += 1
-
 			0xF1: # Disable Visual
 				visual_enabled = false
-
-			0xF2: # Priority Color
+			0xF2: # Priority Color - TODO
 				if i < drawing_commands.size():
+					# prio_color = get_agi_color(drawing_commands[i])
 					i += 1 
-
-			0xF3: # Disable Priority
+			0xF3: # Disable Priority - TODO
 				pass 
-
-			0xF4: # Y-lines
-				i = draw_lines(i, "vertical")
-			0xF5: # X-lines
-				i = draw_lines(i, "horizontal")
-				
+			0xF4: # Y-Corner lines
+				i = draw_y_corner(i)
+			0xF5: # X-Corner lines
+				i = draw_x_corner(i)
 			0xF6: # Absolute Lines
-				i = draw_lines(i, "absolute")
-				
+				i = draw_absolute_lines(i)
 			0xF7: # Relative Lines
-				i = draw_lines(i, "relative")
-				
+				i = draw_relative_lines(i)
 			0xF8: # Flood Fill
-				fill_count += 1
 				if i + 1 < drawing_commands.size():
-					var x = drawing_commands[i] * scaler
-					var y = drawing_commands[i+1] * scaler
+					var x = drawing_commands[i]
+					var y = drawing_commands[i+1]
 					i += 2
-					await agi_flood_fill(x, y, current_color, image, render_id)
+					# Don't await here for performance, let it run.
+					# AGI did not have pre-emptive multitasking.
+					agi_flood_fill(x, y, current_color, image, render_id)
 	
-	print("[render] Completed: %d cmds, %d fills" % [cmd_count, fill_count])
-	
-	if cmd_count >= max_commands:
-		print("[render] WARNING: Hit command limit!")
-	
-	print("[render] Creating texture...")
+	# The low-resolution image is complete.
 	texture = ImageTexture.create_from_image(image)
-	print("[render] Setting scale...")
-	scale = Vector2(8.0 / scaler, 4.0 / scaler)
-	centered = false
+
+	# Set texture filtering to nearest to keep pixels sharp when scaled up.
+	self.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+
+	# To scale correctly, we calculate the scale relative to the BASE resolution.
+	var base_size = Vector2(WIDTH, HEIGHT)
+	
+	var scale_x = window_size.x / base_size.x
+	var scale_y = window_size.y / base_size.y
+
+	# Fill the window by scaling independently on X and Y axes.
+	scale = Vector2(scale_x / scaler, scale_y / scaler)
+	
+	position = Vector2.ZERO
+	centered = false # Position is relative to top-left.
 	
 	var elapsed = Time.get_ticks_msec() - start_time
 	print("[render] Done in %dms" % elapsed)
 
-func draw_lines(index: int, line_type: String) -> int:
+func draw_y_corner(index: int) -> int:
 	var i = index
-	if i + 1 >= drawing_commands.size(): return i
+	if i + 1 >= drawing_commands.size() or drawing_commands[i+1] >= 0xF0: return i
 	
-	# Read START POINT (and scale it)
-	var x = drawing_commands[i] * scaler
-	var y = drawing_commands[i+1] * scaler
-	var start_x = x
-	var start_y = y
+	var x = drawing_commands[i]
+	var y = drawing_commands[i+1]
 	i += 2
 	
-	var line_count = 0
-	var coords_log = []
-
-	# Loop continues as long as we get data (less than 0xF0)
+	draw_pixel(x,y,current_color)
+	
 	while i < drawing_commands.size() and drawing_commands[i] < 0xF0:
-		# Skip 0x00 terminators between line groups
-		if drawing_commands[i] == 0x00:
-			i += 1
-			continue
+		var ny = drawing_commands[i]
+		i += 1
+		draw_pixel_line(x, y, x, ny, current_color)
+		y = ny
 		
-		var nx = x
-		var ny = y
+		if i >= drawing_commands.size() or drawing_commands[i] >= 0xF0: break
 		
-		match line_type:
-			"absolute":
-				# CRITICAL FIX: Prevents reading command as Y coordinate
-				if i + 1 >= drawing_commands.size() or drawing_commands[i+1] >= 0xF0:
-					break
-				
-				nx = drawing_commands[i] * scaler
-				ny = drawing_commands[i+1] * scaler
-				i += 2
-				
-			"vertical":
-				ny = drawing_commands[i] * scaler
-				i += 1
-			"horizontal":
-				nx = drawing_commands[i] * scaler
-				i += 1
-			"relative":
-				var d = drawing_commands[i]
-				i += 1
-				# KQ1 standard bit mask
-				var dx = (d >> 4) & 0x07 
-				var dy = d & 0x07 
-				if (d & 0x80): dx = -dx
-				if (d & 0x08): dy = -dy
-				nx += dx * scaler
-				ny += dy * scaler
-		
+		var nx = drawing_commands[i]
+		i += 1
+		draw_pixel_line(x, y, nx, y, current_color)
+		x = nx
+	return i
+
+func draw_x_corner(index: int) -> int:
+	var i = index
+	if i + 1 >= drawing_commands.size() or drawing_commands[i+1] >= 0xF0: return i
+	
+	var x = drawing_commands[i]
+	var y = drawing_commands[i+1]
+	i += 2
+
+	draw_pixel(x,y,current_color)
+
+	while i < drawing_commands.size() and drawing_commands[i] < 0xF0:
+		var nx = drawing_commands[i]
+		i += 1
+		draw_pixel_line(x, y, nx, y, current_color)
+		x = nx
+
+		if i >= drawing_commands.size() or drawing_commands[i] >= 0xF0: break
+
+		var ny = drawing_commands[i]
+		i += 1
+		draw_pixel_line(x, y, x, ny, current_color)
+		y = ny
+	return i
+
+func draw_absolute_lines(index: int) -> int:
+	var i = index
+	if i + 1 >= drawing_commands.size() or drawing_commands[i+1] >= 0xF0: return i
+	
+	var x = drawing_commands[i]
+	var y = drawing_commands[i+1]
+	i += 2
+
+	draw_pixel(x,y,current_color)
+
+	while i + 1 < drawing_commands.size() and drawing_commands[i] < 0xF0 and drawing_commands[i+1] < 0xF0:
+		var nx = drawing_commands[i]
+		var ny = drawing_commands[i+1]
+		i += 2
 		draw_pixel_line(x, y, nx, ny, current_color)
 		x = nx
 		y = ny
-		line_count += 1
-	
 	return i
-	
-func handle_points(index: int) -> int:
+
+func draw_relative_lines(index: int) -> int:
 	var i = index
-	while i + 1 < drawing_commands.size() and drawing_commands[i] < 0xF0:
-		var x = drawing_commands[i] * scaler; var y = drawing_commands[i+1] * scaler
-		i += 2
-		if visual_enabled and x < (WIDTH * scaler) and y < (HEIGHT * scaler):
-			image.set_pixel(x, y, current_color)
+	if i + 1 >= drawing_commands.size() or drawing_commands[i+1] >= 0xF0: return i
+
+	var x = drawing_commands[i]
+	var y = drawing_commands[i+1]
+	i += 2
+
+	draw_pixel(x,y,current_color)
+
+	while i < drawing_commands.size() and drawing_commands[i] < 0xF0:
+		var d = drawing_commands[i]
+		i += 1
+		var dx = (d >> 4) & 0x07 
+		var dy = d & 0x07 
+		if (d & 0x80): dx = -dx
+		if (d & 0x08): dy = -dy
+		
+		var nx = x + dx
+		var ny = y + dy
+		draw_pixel_line(x, y, nx, ny, current_color)
+		x = nx
+		y = ny
 	return i
+
+func draw_pixel(x: int, y: int, col: Color):
+	if visual_enabled:
+		var sx = x * scaler
+		var sy = y * scaler
+		if sx >= 0 and sx < image.get_width() and sy >= 0 and sy < image.get_height():
+			image.set_pixel(sx, sy, col)
 
 func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	if not visual_enabled: return
 	
-	# Clamping keeps coordinates on scaled screen
-	x0 = clampi(x0, 0, (WIDTH * scaler) - 1)
-	y0 = clampi(y0, 0, (HEIGHT * scaler) - 1)
-	x1 = clampi(x1, 0, (WIDTH * scaler) - 1)
-	y1 = clampi(y1, 0, (HEIGHT * scaler) - 1)
+	x0 *= scaler
+	y0 *= scaler
+	x1 *= scaler
+	y1 *= scaler
 	
+	var w = image.get_width()
+	var h = image.get_height()
+	
+	x0 = clampi(x0, 0, w - 1)
+	y0 = clampi(y0, 0, h - 1)
+	x1 = clampi(x1, 0, w - 1)
+	y1 = clampi(y1, 0, h - 1)
+	
+	# Handle straight lines separately for performance
+	if x0 == x1: # Vertical line
+		for y in range(min(y0, y1), max(y0, y1) + 1):
+			image.set_pixel(x0, y, col)
+		return
+	if y0 == y1: # Horizontal line
+		for x in range(min(x0, x1), max(x0, x1) + 1):
+			image.set_pixel(x, y0, col)
+		return
+
 	var dx = abs(x1 - x0)
 	var dy = abs(y1 - y0)
 	var sx = 1 if x0 < x1 else -1
@@ -204,10 +245,8 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	
 	while true:
 		image.set_pixel(x0, y0, col)
-		
 		if x0 == x1 and y0 == y1:
 			break
-			
 		var e2 = 2 * err
 		if e2 > -dy:
 			err -= dy
@@ -217,96 +256,55 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 			y0 += sy
 
 func _is_white_pixel(pixel: Color) -> bool:
-	# AGI white (color 15) is (1.0, 1.0, 1.0)
-	# Check RGB values with tolerance for floating point precision
-	# With IMAGE_FORMAT_RGBA8, values should be exact after quantization
-	var threshold = 0.98  # Slightly stricter
-	var is_white = pixel.r > threshold and pixel.g > threshold and pixel.b > threshold
-	return is_white
-
-func _colors_match(color1: Color, color2: Color) -> bool:
-	# Check if two colors match with tolerance for floating point precision
-	# Tolerance of 0.01 accounts for color quantization
-	var tolerance = 0.01
-	return abs(color1.r - color2.r) < tolerance and \
-		   abs(color1.g - color2.g) < tolerance and \
-		   abs(color1.b - color2.b) < tolerance
+	return pixel.r > 0.99 and pixel.g > 0.99 and pixel.b > 0.99
 
 func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, render_id: int):
-	# AGI flood fill - only fills WHITE pixels (color 15) with non-white colors
+	if render_id != current_render_id: return
+	if not visual_enabled: return
 	
-	# Abort if this render process has been superseded
-	if render_id != current_render_id:
-		return
-
-	if not visual_enabled: 
-		return
-	if x < 0 or x >= (WIDTH * scaler) or y < 0 or y >= (HEIGHT * scaler):
-		return
+	x *= scaler
+	y *= scaler
 	
-	# Check if start pixel is white
+	var w = target_image.get_width()
+	var h = target_image.get_height()
+	
+	if x < 0 or x >= w or y < 0 or y >= h: return
+	
+	if _is_white_pixel(fill_color): return
+	
 	var start_pixel = target_image.get_pixel(x, y)
-	if not _is_white_pixel(start_pixel):
-		return
+	if not _is_white_pixel(start_pixel): return
 	
-	# If fill color is also white, nothing to do
-	if _is_white_pixel(fill_color):
-		return
-	
-	# Scanline flood fill with stack (from ScummVM)
 	var stack = [Vector2i(x, y)]
-	var pixels_filled = 0
-	var batch_size = 10000
 	
 	while stack.size() > 0:
 		var p = stack.pop_back()
 		
-		# Bounds check
-		if p.x < 0 or p.x >= (WIDTH * scaler) or p.y < 0 or p.y >= (HEIGHT * scaler):
-			continue
+		# Scan left
+		var lx = p.x
+		while lx >= 0 and _is_white_pixel(target_image.get_pixel(lx, p.y)):
+			target_image.set_pixel(lx, p.y, fill_color)
+			lx -= 1
 		
-		# Only fill white pixels
-		if not _is_white_pixel(target_image.get_pixel(p.x, p.y)):
-			continue
+		# Scan right
+		var rx = p.x + 1
+		while rx < w and _is_white_pixel(target_image.get_pixel(rx, p.y)):
+			target_image.set_pixel(rx, p.y, fill_color)
+			rx += 1
 		
-		# Scan left to find border
-		var c = p.x - 1
-		while c >= 0 and _is_white_pixel(target_image.get_pixel(c, p.y)):
-			c -= 1
-		
-		# Scan right from found position, filling pixels and checking spans above/below
-		var new_span_up = true
-		var new_span_down = true
-		c += 1  # Move back to start of white region
-		
-		while c < (WIDTH * scaler) and _is_white_pixel(target_image.get_pixel(c, p.y)):
-			# Fill current pixel
-			target_image.set_pixel(c, p.y, fill_color)
-			pixels_filled += 1
-			
-			# Check pixel above
-			if p.y > 0 and _is_white_pixel(target_image.get_pixel(c, p.y - 1)):
-				if new_span_up:
-					stack.push_back(Vector2i(c, p.y - 1))
-					new_span_up = false
-			else:
-				new_span_up = true
-			
-			# Check pixel below
-			if p.y < (HEIGHT * scaler) - 1 and _is_white_pixel(target_image.get_pixel(c, p.y + 1)):
-				if new_span_down:
-					stack.push_back(Vector2i(c, p.y + 1))
-					new_span_down = false
-			else:
-				new_span_down = true
-			
-			c += 1
-			
-			# Yield periodically to prevent UI freeze
-			if pixels_filled % batch_size == 0:
-				await get_tree().process_frame
-				# Check again after yield
-				if render_id != current_render_id: return
+		# Add spans above and below to stack
+		scan_and_add_spans_to_stack(p.y + 1, lx + 1, rx - 1, stack, target_image)
+		scan_and_add_spans_to_stack(p.y - 1, lx + 1, rx - 1, stack, target_image)
+
+func scan_and_add_spans_to_stack(y: int, lx: int, rx: int, stack: Array, target_image: Image):
+	if y < 0 or y >= target_image.get_height(): return
+	var in_span = false
+	for x in range(lx, rx + 1):
+		if not _is_white_pixel(target_image.get_pixel(x, y)):
+			in_span = false
+		elif not in_span:
+			stack.push_back(Vector2i(x, y))
+			in_span = true
 
 func get_agi_color(index: int) -> Color:
 	var paletti = [
@@ -327,6 +325,6 @@ func get_agi_color(index: int) -> Color:
 		Color(1, 1, 0.33),     # 14 - yellow
 		Color.WHITE            # 15
 	]
-	var clamped_index = clampi(index, 0, 15)
-	var color = paletti[clamped_index]
-	return color
+	if index >= 0 and index < paletti.size():
+		return paletti[index]
+	return Color.BLACK
