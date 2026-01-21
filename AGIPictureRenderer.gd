@@ -30,20 +30,60 @@ func render_image(render_id: int):
 	
 	# Calculate scaler based on the viewport size to render at higher resolution
 	var window_size = get_viewport().get_visible_rect().size
+	var target_scaler = 1
 	
 	if force_low_resolution:
-		scaler = 1
+		target_scaler = 1
 	elif auto_scaling:
-		scaler = max(1, int(max(window_size.x / WIDTH, window_size.y / HEIGHT)))
+		target_scaler = max(1, int(max(window_size.x / WIDTH, window_size.y / HEIGHT)))
+	else:
+		target_scaler = scaler
 	
-	# Create a scaled-resolution image based on the scaler.
-	image = Image.create(WIDTH * scaler, HEIGHT * scaler, false, Image.FORMAT_RGBA8)
-	image.fill(Color.WHITE)
+	# PASS 1: Render to Low Resolution (160x200)
+	# This ensures flood fills are topologically correct according to AGI specs.
+	var low_res_image = Image.create(WIDTH, HEIGHT, false, Image.FORMAT_RGBA8)
+	low_res_image.fill(Color.WHITE)
 	
+	# Set context for low-res render
+	image = low_res_image
+	scaler = 1
+	
+	_process_commands(render_id, true)
+
+	# PASS 2: Create High Resolution Image
+	# Upscale the low-res result to get the filled backgrounds
+	if target_scaler > 1:
+		image = low_res_image.duplicate()
+		image.resize(WIDTH * target_scaler, HEIGHT * target_scaler, Image.INTERPOLATE_NEAREST)
+		scaler = target_scaler
+		# Draw lines again on top for sharpness (skip flood fills)
+		_process_commands(render_id, false)
+	
+	# The image is complete.
+	texture = ImageTexture.create_from_image(image)
+
+	# Set texture filtering to nearest to keep pixels sharp when scaled up.
+	self.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+
+	# To scale correctly, we calculate the scale relative to the BASE resolution.
+	var base_size = Vector2(WIDTH, HEIGHT)
+	
+	var scale_x = window_size.x / base_size.x
+	var scale_y = window_size.y / base_size.y
+
+	# Fill the window by scaling independently on X and Y axes.
+	scale = Vector2(scale_x / scaler, scale_y / scaler)
+	
+	position = Vector2.ZERO
+	centered = false # Position is relative to top-left.
+	
+	var elapsed = Time.get_ticks_msec() - start_time
+	print("[render] Done in %dms" % elapsed)
+
+func _process_commands(render_id: int, do_flood_fill: bool):
 	var i = 0
 	visual_enabled = true 
 	current_color = Color.BLACK
-	# TODO: Add priority screen handling
 	
 	if drawing_commands.size() == 0:
 		return
@@ -83,34 +123,13 @@ func render_image(render_id: int):
 			0xF7: # Relative Lines
 				i = draw_relative_lines(i)
 			0xF8: # Flood Fill
-				if i + 1 < drawing_commands.size():
-					var x = drawing_commands[i]
-					var y = drawing_commands[i+1]
-					i += 2
-					# Don't await here for performance, let it run.
-					# AGI did not have pre-emptive multitasking.
-					agi_flood_fill(x, y, current_color, image, render_id)
-	
-	# The low-resolution image is complete.
-	texture = ImageTexture.create_from_image(image)
-
-	# Set texture filtering to nearest to keep pixels sharp when scaled up.
-	self.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-
-	# To scale correctly, we calculate the scale relative to the BASE resolution.
-	var base_size = Vector2(WIDTH, HEIGHT)
-	
-	var scale_x = window_size.x / base_size.x
-	var scale_y = window_size.y / base_size.y
-
-	# Fill the window by scaling independently on X and Y axes.
-	scale = Vector2(scale_x / scaler, scale_y / scaler)
-	
-	position = Vector2.ZERO
-	centered = false # Position is relative to top-left.
-	
-	var elapsed = Time.get_ticks_msec() - start_time
-	print("[render] Done in %dms" % elapsed)
+				i = draw_flood_fill(i, do_flood_fill, render_id)
+			0xF9: # Change Pen Style
+				if i < drawing_commands.size():
+					# var style = drawing_commands[i]
+					i += 1
+			0xFA: # Plot
+				i = draw_plot(i)
 
 func draw_y_corner(index: int) -> int:
 	var i = index
@@ -204,6 +223,25 @@ func draw_relative_lines(index: int) -> int:
 		y = ny
 	return i
 
+func draw_flood_fill(index: int, do_fill: bool, render_id: int) -> int:
+	var i = index
+	while i + 1 < drawing_commands.size() and drawing_commands[i] < 0xF0 and drawing_commands[i+1] < 0xF0:
+		var x = drawing_commands[i]
+		var y = drawing_commands[i+1]
+		i += 2
+		if do_fill:
+			agi_flood_fill(x, y, current_color, image, render_id)
+	return i
+
+func draw_plot(index: int) -> int:
+	var i = index
+	while i + 1 < drawing_commands.size() and drawing_commands[i] < 0xF0 and drawing_commands[i+1] < 0xF0:
+		var x = drawing_commands[i]
+		var y = drawing_commands[i+1]
+		i += 2
+		draw_pixel(x, y, current_color)
+	return i
+
 func draw_pixel(x: int, y: int, col: Color):
 	if visual_enabled:
 		_fill_rect_safe(x * scaler, y * scaler, scaler, scaler, col)
@@ -246,10 +284,8 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	var w = image.get_width()
 	var h = image.get_height()
 	
-	x0 = clampi(x0, 0, w - 1)
-	y0 = clampi(y0, 0, h - 1)
-	x1 = clampi(x1, 0, w - 1)
-	y1 = clampi(y1, 0, h - 1)
+	# Do not clamp coordinates here, as it changes the line slope and causes gaps.
+	# _fill_rect_safe handles clipping against image bounds.
 	
 	# Handle straight lines separately for performance
 	if x0 == x1: # Vertical line
@@ -271,6 +307,7 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 	
 	while true:
 		_fill_rect_safe(x0, y0, scaler, scaler, col)
+		
 		if x0 == x1 and y0 == y1:
 			break
 		var e2 = 2 * err
@@ -282,55 +319,98 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 			y0 += sy
 
 func _is_white_pixel(pixel: Color) -> bool:
-	return pixel.r > 0.99 and pixel.g > 0.99 and pixel.b > 0.99
+	return pixel.r > 0.95 and pixel.g > 0.95 and pixel.b > 0.95
 
 func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, render_id: int):
 	if render_id != current_render_id: return
 	if not visual_enabled: return
 	
-	x *= scaler
-	y *= scaler
+	var sx = x * scaler
+	var sy = y * scaler
 	
 	var w = target_image.get_width()
 	var h = target_image.get_height()
 	
-	if x < 0 or x >= w or y < 0 or y >= h: return
+	if sx < 0 or sx >= w or sy < 0 or sy >= h:
+		return
 	
-	if _is_white_pixel(fill_color): return
+	if _is_white_pixel(fill_color):
+		return
 	
-	var start_pixel = target_image.get_pixel(x, y)
-	if not _is_white_pixel(start_pixel): return
+	# Find a valid starting pixel within the scaled block.
+	# High-res line drawing might partially cover the seed block.
+	var start_x = -1
+	var start_y = -1
+	var found = false
 	
-	var stack = [Vector2i(x, y)]
+	# 1. Check the intended block (defined by scaler)
+	for dy in range(scaler):
+		for dx in range(scaler):
+			var check_x = sx + dx
+			var check_y = sy + dy
+			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < h:
+				if _is_white_pixel(target_image.get_pixel(check_x, check_y)):
+					start_x = check_x
+					start_y = check_y
+					found = true
+					break
+		if found: break
+	
+	# 2. If not found, and we are in low-res (Pass 1), try neighbors to handle off-by-one line drawing
+	if not found and scaler == 1:
+		var neighbors = [Vector2i(0, -1), Vector2i(0, 1), Vector2i(-1, 0), Vector2i(1, 0)]
+		for n in neighbors:
+			var check_x = sx + n.x
+			var check_y = sy + n.y
+			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < h:
+				if _is_white_pixel(target_image.get_pixel(check_x, check_y)):
+					start_x = check_x
+					start_y = check_y
+					found = true
+					break
+	
+	if not found:
+		return
+	
+	var stack = [Vector2i(start_x, start_y)]
 	
 	while stack.size() > 0:
 		var p = stack.pop_back()
+		var px = p.x
+		var py = p.y
+		
+		if py < 0 or py >= h or px < 0 or px >= w: continue
+		if not _is_white_pixel(target_image.get_pixel(px, py)): continue
 		
 		# Scan left
-		var lx = p.x
-		while lx >= 0 and _is_white_pixel(target_image.get_pixel(lx, p.y)):
-			target_image.set_pixel(lx, p.y, fill_color)
+		var lx = px
+		while lx > 0 and _is_white_pixel(target_image.get_pixel(lx - 1, py)):
 			lx -= 1
 		
 		# Scan right
-		var rx = p.x + 1
-		while rx < w and _is_white_pixel(target_image.get_pixel(rx, p.y)):
-			target_image.set_pixel(rx, p.y, fill_color)
+		var rx = px
+		while rx < w - 1 and _is_white_pixel(target_image.get_pixel(rx + 1, py)):
 			rx += 1
 		
+		# Fill the span
+		var span_w = rx - lx + 1
+		target_image.fill_rect(Rect2i(lx, py, span_w, 1), fill_color)
+		
 		# Add spans above and below to stack
-		scan_and_add_spans_to_stack(p.y + 1, lx + 1, rx - 1, stack, target_image)
-		scan_and_add_spans_to_stack(p.y - 1, lx + 1, rx - 1, stack, target_image)
+		if py > 0:
+			scan_and_add_spans_to_stack(py - 1, lx, rx, stack, target_image)
+		if py < h - 1:
+			scan_and_add_spans_to_stack(py + 1, lx, rx, stack, target_image)
 
 func scan_and_add_spans_to_stack(y: int, lx: int, rx: int, stack: Array, target_image: Image):
-	if y < 0 or y >= target_image.get_height(): return
-	var in_span = false
+	var added = false
 	for x in range(lx, rx + 1):
-		if not _is_white_pixel(target_image.get_pixel(x, y)):
-			in_span = false
-		elif not in_span:
-			stack.push_back(Vector2i(x, y))
-			in_span = true
+		if _is_white_pixel(target_image.get_pixel(x, y)):
+			if not added:
+				stack.push_back(Vector2i(x, y))
+				added = true
+		else:
+			added = false
 
 func get_agi_color(index: int) -> Color:
 	var paletti = [
