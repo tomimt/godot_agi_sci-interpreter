@@ -10,6 +10,7 @@ var auto_scaling: bool = false
 
 const WIDTH = 160
 const HEIGHT = 200 # Actually 168 in AGI, but many resources use more. 200 is safer.
+const AGI_HEIGHT = 168
 var current_render_id = 0
 
 # --- Refactored Code ---
@@ -331,12 +332,18 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 	var w = target_image.get_width()
 	var h = target_image.get_height()
 	
-	if sx < 0 or sx >= w or sy < 0 or sy >= h:
+	# AGI picture height is 168. Fills should not go below this, as the bottom edge
+	# acts as a container for open shapes.
+	var limit_h = min(h, AGI_HEIGHT * scaler)
+	
+	if sx < 0 or sx >= w or sy < 0 or sy >= limit_h:
 		return
 	
 	if _is_white_pixel(fill_color):
 		return
 	
+	print("[FloodFill] Request at %d,%d (scaled %d,%d) Color: %s" % [x, y, sx, sy, fill_color.to_html()])
+
 	# Find a valid starting pixel within the scaled block.
 	# High-res line drawing might partially cover the seed block.
 	var start_x = -1
@@ -358,20 +365,44 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 	
 	# 2. If not found, and we are in low-res (Pass 1), try neighbors to handle off-by-one line drawing
 	if not found and scaler == 1:
-		var neighbors = [Vector2i(0, -1), Vector2i(0, 1), Vector2i(-1, 0), Vector2i(1, 0)]
+		var neighbors = [
+			Vector2i(0, -1), Vector2i(0, 1), Vector2i(-1, 0), Vector2i(1, 0),
+			Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)
+		]
+		
+		var best_candidate = Vector2i(-1, -1)
+		var max_score = -1
+		
 		for n in neighbors:
 			var check_x = sx + n.x
 			var check_y = sy + n.y
-			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < h:
+			
+			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < limit_h:
 				if _is_white_pixel(target_image.get_pixel(check_x, check_y)):
-					start_x = check_x
-					start_y = check_y
-					found = true
-					break
+					# Found a white neighbor. Calculate its score based on openness.
+					var score = 0
+					for nn in neighbors:
+						var nx = check_x + nn.x
+						var ny = check_y + nn.y
+						if nx >= 0 and nx < w and ny >= 0 and ny < limit_h:
+							if _is_white_pixel(target_image.get_pixel(nx, ny)):
+								score += 1
+					
+					if score > max_score:
+						max_score = score
+						best_candidate = Vector2i(check_x, check_y)
+		
+		if best_candidate.x != -1:
+			start_x = best_candidate.x
+			start_y = best_candidate.y
+			found = true
 	
 	if not found:
+		var existing = target_image.get_pixel(sx, sy)
+		print("[FloodFill] BLOCKED at %d,%d. Existing color: %s" % [sx, sy, existing.to_html()])
 		return
 	
+	print("[FloodFill] Executing at %d,%d" % [start_x, start_y])
 	var stack = [Vector2i(start_x, start_y)]
 	
 	while stack.size() > 0:
@@ -379,7 +410,7 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 		var px = p.x
 		var py = p.y
 		
-		if py < 0 or py >= h or px < 0 or px >= w: continue
+		if py < 0 or py >= limit_h or px < 0 or px >= w: continue
 		if not _is_white_pixel(target_image.get_pixel(px, py)): continue
 		
 		# Scan left
@@ -399,7 +430,7 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 		# Add spans above and below to stack
 		if py > 0:
 			scan_and_add_spans_to_stack(py - 1, lx, rx, stack, target_image)
-		if py < h - 1:
+		if py < limit_h - 1:
 			scan_and_add_spans_to_stack(py + 1, lx, rx, stack, target_image)
 
 func scan_and_add_spans_to_stack(y: int, lx: int, rx: int, stack: Array, target_image: Image):
