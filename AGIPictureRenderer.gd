@@ -440,7 +440,7 @@ func _fill_rect_safe(x: int, y: int, w: int, h: int, col: Color):
 		
 		if scaler == 1:
 			var mask_val = MASK_LINE if current_draw_mode == DrawMode.MODE_LINE else MASK_FILL
-			if current_draw_mode == DrawMode.MODE_PLOT: mask_val = MASK_FILL
+			if current_draw_mode == DrawMode.MODE_PLOT: mask_val = MASK_LINE
 			for my in range(ry, ry + rh):
 				for mx in range(rx, rx + rw):
 					pixel_mask[my * WIDTH + mx] = mask_val
@@ -491,7 +491,21 @@ func draw_pixel_line(x0: int, y0: int, x1: int, y1: int, col: Color):
 			y0 += sy
 
 func _is_white_pixel(pixel: Color) -> bool:
-	return pixel.r > 0.95 and pixel.g > 0.95 and pixel.b > 0.95
+	# A pixel is considered "white" (and thus fillable) if all its color
+	# components are very close to 1.0.
+	# Using a high threshold like 0.98 makes the check stricter and helps
+	# prevent flood fill from leaking through anti-aliased edges of pale-colored lines
+	# (e.g., yellow on a white background).
+	return pixel.r > 0.98 and pixel.g > 0.98 and pixel.b > 0.98
+
+func _is_pixel_fillable(x: int, y: int, img: Image) -> bool:
+	# In low-res mode, use the pixel mask to strictly enforce line barriers.
+	# This prevents bleeding through jagged (diagonal) lines where color checks might fail.
+	if scaler == 1:
+		var idx = y * WIDTH + x
+		if idx >= 0 and idx < pixel_mask.size() and pixel_mask[idx] == MASK_LINE:
+			return false
+	return _is_white_pixel(img.get_pixel(x, y))
 
 func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, render_id: int):
 	if render_id != current_render_id: return
@@ -534,7 +548,7 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 			var check_x = sx + dx
 			var check_y = sy + dy
 			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < limit_h:
-				if _is_white_pixel(target_image.get_pixel(check_x, check_y)):
+				if _is_pixel_fillable(check_x, check_y, target_image):
 					var dist = Vector2(check_x, check_y).distance_squared_to(Vector2(center_x, center_y))
 					if dist < best_dist:
 						best_dist = dist
@@ -544,7 +558,9 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 	
 	# 2. If not found (block is fully covered), try neighbors.
 	#    This handles cases where the line is thick or shifted.
-	if not found:
+	#    Only do this in high-res mode. In low-res (scaler=1), lines are exact,
+	#    so jumping a blocked pixel usually means jumping a boundary.
+	if not found and scaler > 1:
 		# Use 4-way connectivity to avoid jumping diagonal lines which causes leaks
 		var neighbors = [
 			Vector2i(0, -1), Vector2i(0, 1), Vector2i(-1, 0), Vector2i(1, 0)
@@ -559,14 +575,14 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 			var check_y = sy + n.y
 			
 			if check_x >= 0 and check_x < w and check_y >= 0 and check_y < limit_h:
-				if _is_white_pixel(target_image.get_pixel(check_x, check_y)):
+				if _is_pixel_fillable(check_x, check_y, target_image):
 					# Found a white neighbor. Calculate its score based on openness.
 					var score = 0
 					for nn in neighbors:
 						var nx = check_x + nn.x
 						var ny = check_y + nn.y
 						if nx >= 0 and nx < w and ny >= 0 and ny < limit_h:
-							if _is_white_pixel(target_image.get_pixel(nx, ny)):
+							if _is_pixel_fillable(nx, ny, target_image):
 								score += 1
 					
 					# Tie-breaking with distance to center of original block
@@ -600,16 +616,16 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 		var py = p.y
 		
 		if py < 0 or py >= limit_h or px < 0 or px >= w: continue
-		if not _is_white_pixel(target_image.get_pixel(px, py)): continue
+		if not _is_pixel_fillable(px, py, target_image): continue
 		
 		# Scan left
 		var lx = px
-		while lx > 0 and _is_white_pixel(target_image.get_pixel(lx - 1, py)):
+		while lx > 0 and _is_pixel_fillable(lx - 1, py, target_image):
 			lx -= 1
 		
 		# Scan right
 		var rx = px
-		while rx < w - 1 and _is_white_pixel(target_image.get_pixel(rx + 1, py)):
+		while rx < w - 1 and _is_pixel_fillable(rx + 1, py, target_image):
 			rx += 1
 		
 		# Fill the span
@@ -630,7 +646,7 @@ func agi_flood_fill(x: int, y: int, fill_color: Color, target_image: Image, rend
 func scan_and_add_spans_to_stack(y: int, lx: int, rx: int, stack: Array, target_image: Image):
 	var added = false
 	for x in range(lx, rx + 1):
-		if _is_white_pixel(target_image.get_pixel(x, y)):
+		if _is_pixel_fillable(x, y, target_image):
 			if not added:
 				stack.push_back(Vector2i(x, y))
 				added = true
