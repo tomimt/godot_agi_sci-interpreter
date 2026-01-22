@@ -9,6 +9,38 @@ var force_low_resolution: bool = false
 var auto_scaling: bool = false
 var smooth_curves: bool = true
 
+var use_enhanced_palette: bool = false # New variable for enhanced colors
+
+# AGI original palette
+const AGI_PALETTE = [
+	Color.BLACK,           # 0
+	Color(0, 0, 0.66),     # 1 - blue
+	Color(0, 0.66, 0),     # 2 - green
+	Color(0, 0.66, 0.66),  # 3 - cyan
+	Color(0.66, 0, 0),     # 4 - red
+	Color(0.66, 0, 0.66),  # 5 - magenta
+	Color(0.66, 0.33, 0),  # 6 - brown/orange
+	Color(0.66, 0.66, 0.66), # 7 - light gray
+	Color(0.33, 0.33, 0.33), # 8 - dark gray
+	Color(0.33, 0.33, 1),  # 9 - light blue
+	Color(0.33, 1, 0.33),  # 10 - light green
+	Color(0.33, 1, 1),     # 11 - light cyan
+	Color(1, 0.33, 0.33),  # 12 - light red
+	Color(1, 0.33, 1),     # 13 - light magenta
+	Color(1, 1, 0.33),     # 14 - yellow
+	Color.WHITE            # 15
+]
+
+# Enhanced Amiga-like palette (more vibrant)
+const AMIGA_PALETTE = [
+	Color.BLACK, Color(0.0, 0.0, 0.8), Color(0.0, 0.8, 0.0), Color(0.0, 0.8, 0.8),
+	Color(0.8, 0.0, 0.0), Color(0.8, 0.0, 0.8), Color(0.8, 0.4, 0.0), Color(0.8, 0.8, 0.8),
+	Color(0.4, 0.4, 0.4), Color(0.4, 0.4, 1.0), Color(0.4, 1.0, 0.4), Color(0.4, 1.0, 1.0),
+	Color(1.0, 0.4, 0.4), Color(1.0, 0.4, 1.0), Color(1.0, 1.0, 0.4), Color.WHITE
+]
+
+# --- Refactored Code ---
+
 const WIDTH = 160
 const HEIGHT = 200 # Actually 168 in AGI, but many resources use more. 200 is safer.
 const AGI_HEIGHT = 168
@@ -19,7 +51,6 @@ const MASK_LINE = 1
 const MASK_FILL = 2
 enum DrawMode { MODE_LINE, MODE_FILL, MODE_PLOT }
 var current_draw_mode = DrawMode.MODE_LINE
-
 # --- Refactored Code ---
 
 func set_data(data: PackedByteArray):
@@ -84,6 +115,7 @@ func render_image(render_id: int):
 	self.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 
 	# To scale correctly, we calculate the scale relative to the BASE resolution.
+	# This is for the Sprite2D node itself, not the internal image scaling.
 	var base_size = Vector2(WIDTH, HEIGHT)
 	
 	var scale_x = window_size.x / base_size.x
@@ -101,7 +133,7 @@ func render_image(render_id: int):
 func _process_commands(render_id: int, do_flood_fill: bool):
 	var i = 0
 	visual_enabled = true 
-	current_color = Color.BLACK
+	current_color = get_agi_color(0) # Default to AGI Black
 	current_draw_mode = DrawMode.MODE_LINE
 	
 	if drawing_commands.size() == 0:
@@ -606,26 +638,12 @@ func scan_and_add_spans_to_stack(y: int, lx: int, rx: int, stack: Array, target_
 			added = false
 
 func get_agi_color(index: int) -> Color:
-	var paletti = [
-		Color.BLACK,           # 0
-		Color(0, 0, 0.66),     # 1 - blue
-		Color(0, 0.66, 0),     # 2 - green
-		Color(0, 0.66, 0.66),  # 3 - cyan
-		Color(0.66, 0, 0),     # 4 - red
-		Color(0.66, 0, 0.66),  # 5 - magenta
-		Color(0.66, 0.33, 0),  # 6 - brown/orange
-		Color(0.66, 0.66, 0.66), # 7 - light gray
-		Color(0.33, 0.33, 0.33), # 8 - dark gray
-		Color(0.33, 0.33, 1),  # 9 - light blue
-		Color(0.33, 1, 0.33),  # 10 - light green
-		Color(0.33, 1, 1),     # 11 - light cyan
-		Color(1, 0.33, 0.33),  # 12 - light red
-		Color(1, 0.33, 1),     # 13 - light magenta
-		Color(1, 1, 0.33),     # 14 - yellow
-		Color.WHITE            # 15
-	]
-	if index >= 0 and index < paletti.size():
-		return paletti[index]
+	var palette_to_use = AGI_PALETTE
+	if use_enhanced_palette:
+		palette_to_use = AMIGA_PALETTE
+
+	if index >= 0 and index < palette_to_use.size():
+		return palette_to_use[index]
 	return Color.BLACK
 
 func _remove_lines_from_low_res(img: Image):

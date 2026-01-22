@@ -42,6 +42,25 @@ func setup_ui():
 	)
 	canvas.add_child(scale_opt)
 	
+	var color_opt = OptionButton.new()
+	color_opt.position = Vector2(350, 10) # Position next to scale_opt
+	color_opt.add_item("Original")
+	color_opt.add_item("Enhanced")
+	color_opt.selected = 0 # Default to original
+	
+	if has_node("Renderer"):
+		$Renderer.use_enhanced_palette = false # Ensure default is original
+	
+	color_opt.item_selected.connect(func(idx):
+		if has_node("Renderer"):
+			# idx 0 for Original, 1 for Enhanced
+			$Renderer.use_enhanced_palette = (idx == 1) 
+			
+			if not $Renderer.drawing_commands.is_empty():
+				$Renderer.set_data($Renderer.drawing_commands)
+	)
+	canvas.add_child(color_opt)
+	
 	file_dialog = FileDialog.new()
 	file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
