@@ -10,6 +10,7 @@ var objects_container: Node2D
 var ui_layer: CanvasLayer
 var game_layer: CanvasLayer # holds the running AGIGame, if any
 var sound_mode := AGISound.Mode.TANDY # sound for the game: PC speaker or Tandy
+var hires_text := false # game text drawn with a scalable font
 const AGIView = preload("res://AGIView.gd")
 
 func _ready():
@@ -77,6 +78,10 @@ func setup_ui():
 	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	file_dialog.size = Vector2(600, 500)
 	file_dialog.dir_selected.connect(func(path):
+		# Apple II disk images (Sierra Hi-Res Adventure): open the picture viewer
+		if not ADLHiRes6.find_disk_images(path).is_empty():
+			open_disk_viewer(path)
+			return
 		current_game_dir = path
 		image_list.clear()
 		view_list.clear()
@@ -101,6 +106,13 @@ func setup_ui():
 	start_btn.pressed.connect(start_game)
 	canvas.add_child(start_btn)
 
+	var text_check = CheckBox.new()
+	text_check.text = "Hi-res text"
+	text_check.position = Vector2(750, 10)
+	text_check.button_pressed = hires_text
+	text_check.toggled.connect(func(on): hires_text = on)
+	canvas.add_child(text_check)
+
 ## Run the game in current_game_dir with the selected palette. The viewer is
 ## hidden until the game quits.
 func start_game():
@@ -112,6 +124,7 @@ func start_game():
 	var game = AGIGame.new()
 	game.game_dir = current_game_dir
 	game.sound_mode = sound_mode
+	game.hires_text = hires_text
 	if has_node("Renderer"):
 		game.use_enhanced_palette = $Renderer.use_enhanced_palette
 		# The renderer's current resolution (also when auto scaling picked it)
@@ -121,6 +134,25 @@ func start_game():
 	game.game_exited.connect(_on_game_exited)
 	game_layer.add_child(game)
 	ui_layer.hide()
+
+## Browse the pictures of an Apple II Sierra game from its disk images (adl/).
+## Shown in place of the AGI viewer until it is closed.
+func open_disk_viewer(dir: String):
+	if game_layer:
+		return
+	game_layer = CanvasLayer.new()
+	game_layer.layer = 10
+	add_child(game_layer)
+	var viewer = ADLViewer.new()
+	viewer.game_dir = dir
+	# Same picture scaling as the AGI game: smoothed lines at 2x / 4x
+	ADLViewer.picture_scale = $Renderer.scaler if $Renderer.smooth_curves else 1
+	viewer.closed.connect(_on_game_exited)
+	game_layer.add_child(viewer)
+	ui_layer.hide()
+	if has_node("Renderer"):
+		$Renderer.hide()
+		$Renderer.set_process_input(false)
 
 func _on_game_exited():
 	if game_layer:

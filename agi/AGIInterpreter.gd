@@ -196,6 +196,12 @@ var pic_raw := PackedByteArray() # pic_vis as decoded, before add.to.pic
 var shown_hi := PackedByteArray()
 var shown_raw := PackedByteArray()
 var hires_version := 0 # bumped when shown_hi changes
+# High-resolution text: render_screen() draws only the cell backgrounds of
+# printable ASCII characters and lists the characters in text_glyphs
+# (fb index of the cell's top-left pixel -> Vector2i(char, fg color)), for the
+# front end to draw with a scalable font. Other characters stay bitmaps.
+var hires_text := false
+var text_glyphs := {}
 # How the current picture was built, replayed on restore:
 # ["draw", nr], ["overlay", nr], ["add", [view, loop, cel, x, y, pri, border]]
 var _pic_log: Array = []
@@ -2645,6 +2651,7 @@ func render_screen() -> PackedByteArray:
 	var fb := PackedByteArray()
 	fb.resize(SCREEN_W * SCREEN_H)
 	fb.fill(0)
+	text_glyphs = {}
 	if gfx_mode:
 		var src: PackedByteArray = comp_pri if show_priority_screen else shown_vis
 		if show_obj.size() > 0:
@@ -2698,6 +2705,14 @@ func _blit_cel(buf: PackedByteArray, cel: Dictionary, x: int, y: int) -> void:
 				buf[sy * SCRIPT_WIDTH + sx] = c
 
 func _draw_glyph(fb: PackedByteArray, py: int, px: int, ch: int, fg: int, bg: int) -> void:
+	if hires_text:
+		var key = py * SCREEN_W + px
+		var code = ch & 0x7F
+		if code > 32 and code < 127:
+			_fill_rect(fb, px, py, 8, 8, bg)
+			text_glyphs[key] = Vector2i(code, fg)
+			return
+		text_glyphs.erase(key)
 	var base = (ch & 0x7F) * 8
 	for r in range(8):
 		var y = py + r
@@ -2712,6 +2727,12 @@ func _draw_glyph(fb: PackedByteArray, py: int, px: int, ch: int, fg: int, bg: in
 
 func _draw_box(fb: PackedByteArray, x: int, y: int, w: int, h: int, bg: int, line: int) -> void:
 	_fill_rect(fb, x, y, w, h, bg)
+	if hires_text and not text_glyphs.is_empty():
+		# Characters (all on the 8x8 grid) that the box covers are gone
+		for cy in range(maxi(0, y - y % 8 - 8), y + h, 8):
+			for cx in range(maxi(0, x - x % 8 - 8), x + w, 8):
+				if cx + 8 > x and cy + 8 > y:
+					text_glyphs.erase(cy * SCREEN_W + cx)
 	if line == bg:
 		return
 	# EGA frame (GfxMgr::drawBox): lines inset 2px horizontally, 1px vertically

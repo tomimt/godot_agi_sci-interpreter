@@ -14,6 +14,9 @@ var use_enhanced_palette := false
 var hires_scale := 1
 ## AGISound.Mode: PC_SPEAKER (one voice) or TANDY (three voices and noise)
 var sound_mode := AGISound.Mode.TANDY
+## Draw text with a scalable font at the window's resolution instead of the
+## 8x8 bitmap font
+var hires_text := false
 
 var interpreter: AGIInterpreter
 var _texture_rect: TextureRect
@@ -25,6 +28,46 @@ var _audio: AudioStreamPlayer
 var _playback: AudioStreamGeneratorPlayback
 var _shake_time := 0.0
 var _dirty := true
+var _text_overlay: TextOverlay
+
+## Draws the interpreter's text_glyphs over the screen with a monospace system
+## font, one glyph centered in each 8x8 character cell.
+class TextOverlay extends Control:
+	var glyphs := {}
+	var palette: Array = []
+	var font: Font
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var f = SystemFont.new()
+		f.font_names = PackedStringArray(["Consolas", "DejaVu Sans Mono", "Menlo", "Courier New", "Monospace"])
+		f.font_weight = 600
+		f.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
+		f.hinting = TextServer.HINTING_LIGHT
+		font = f
+		resized.connect(queue_redraw)
+
+	func _draw() -> void:
+		if glyphs.is_empty():
+			return
+		var cw = size.x / AGIInterpreter.TEXT_COLS
+		var ch = size.y / AGIInterpreter.TEXT_ROWS
+		# Fit the font to the cell height, then widen it a little towards the
+		# shape of the original (square-celled) font, without overflowing the cell
+		var fsize = maxi(6, int(ch * 0.92))
+		var adv = font.get_char_size("M".unicode_at(0), fsize).x
+		var sx = clampf(cw * 0.85 / maxf(adv, 1.0), 1.0, 1.5)
+		var ascent = font.get_ascent(fsize)
+		var baseline = (ch - font.get_height(fsize)) * 0.5 + ascent
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2(sx, 1.0))
+		for key in glyphs:
+			var g: Vector2i = glyphs[key]
+			var col = (key % AGIInterpreter.SCREEN_W) / 8
+			var row = (key / AGIInterpreter.SCREEN_W) / 8
+			var w = font.get_char_size(g.x, fsize).x * sx
+			var pos = Vector2((col * cw + (cw - w) * 0.5) / sx, row * ch + baseline)
+			draw_char(font, pos, String.chr(g.x), fsize, palette[g.y & 15])
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -50,6 +93,11 @@ func _ready() -> void:
 	aspect.add_child(_texture_rect)
 
 	_build_palette()
+	if hires_text:
+		_text_overlay = TextOverlay.new()
+		var palette = RendererScript.AMIGA_PALETTE if use_enhanced_palette else RendererScript.AGI_PALETTE
+		_text_overlay.palette = Array(palette)
+		_texture_rect.add_child(_text_overlay)
 
 	var res = AGIResources.new()
 	if not res.open(game_dir):
@@ -58,6 +106,7 @@ func _ready() -> void:
 		return
 	interpreter = AGIInterpreter.new()
 	interpreter.hires_scale = hires_scale
+	interpreter.hires_text = hires_text
 	interpreter.sound_mode = sound_mode
 	_setup_audio()
 	interpreter.quit_requested.connect(_on_quit)
@@ -146,6 +195,9 @@ func _present() -> void:
 		_texture_rect.texture = _texture
 	else:
 		_texture.update(img)
+	if _text_overlay:
+		_text_overlay.glyphs = interpreter.text_glyphs
+		_text_overlay.queue_redraw()
 
 func _update_hires() -> void:
 	_material.set_shader_parameter("game_top", interpreter.game_row * 8.0 / AGIInterpreter.SCREEN_H)
