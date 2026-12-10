@@ -1,0 +1,217 @@
+class_name AGIGame
+extends Control
+## Runs an AGI game: drives AGIInterpreter, shows its 320x200 screen (4:3, like
+## the original monitor) and feeds it keyboard input.
+
+signal game_exited
+
+const RendererScript = preload("res://AGIPictureRenderer.gd")
+
+var game_dir := "res://agi_data"
+var use_enhanced_palette := false
+## Picture resolution multiplier (1 = original). Above 1, pictures are drawn
+## smoothed at that resolution; sprites and text keep the original resolution.
+var hires_scale := 1
+## AGISound.Mode: PC_SPEAKER (one voice) or TANDY (three voices and noise)
+var sound_mode := AGISound.Mode.TANDY
+
+var interpreter: AGIInterpreter
+var _texture_rect: TextureRect
+var _texture: ImageTexture
+var _hi_texture: ImageTexture
+var _hi_version := -1
+var _material: ShaderMaterial
+var _audio: AudioStreamPlayer
+var _playback: AudioStreamGeneratorPlayback
+var _shake_time := 0.0
+var _dirty := true
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	focus_mode = Control.FOCUS_ALL
+
+	var bg = ColorRect.new()
+	bg.color = Color.BLACK
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(bg)
+
+	var aspect = AspectRatioContainer.new()
+	aspect.ratio = 4.0 / 3.0
+	aspect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	aspect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(aspect)
+
+	_texture_rect = TextureRect.new()
+	_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_texture_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	_texture_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_texture_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	aspect.add_child(_texture_rect)
+
+	_build_palette()
+
+	var res = AGIResources.new()
+	if not res.open(game_dir):
+		push_error("No AGI game found in " + game_dir)
+		game_exited.emit()
+		return
+	interpreter = AGIInterpreter.new()
+	interpreter.hires_scale = hires_scale
+	interpreter.sound_mode = sound_mode
+	_setup_audio()
+	interpreter.quit_requested.connect(_on_quit)
+	interpreter.shake_requested.connect(func(count): _shake_time = count * 0.1)
+	interpreter.start(res)
+	grab_focus()
+
+## The screen is uploaded as palette indices (one byte per pixel); this shader
+## maps them to colors, so switching palettes costs nothing per frame. Pixels
+## marked HIRES_MARK take their color from the hi-res picture, which covers the
+## game area (game_top..game_top + game_height, as fractions of the screen).
+const PALETTE_SHADER = """
+shader_type canvas_item;
+uniform vec4 palette[16];
+uniform sampler2D hi_tex : filter_nearest;
+uniform bool use_hi = false;
+uniform float game_top = 0.04;
+uniform float game_height = 0.84;
+void fragment() {
+	int idx = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
+	if (idx >= 16) {
+		idx = 0;
+		if (use_hi) {
+			vec2 huv = vec2(UV.x, (UV.y - game_top) / game_height);
+			idx = int(texture(hi_tex, huv).r * 255.0 + 0.5);
+		}
+	}
+	COLOR = palette[idx & 15];
+}
+"""
+
+func _build_palette() -> void:
+	var palette = RendererScript.AMIGA_PALETTE if use_enhanced_palette else RendererScript.AGI_PALETTE
+	var shader = Shader.new()
+	shader.code = PALETTE_SHADER
+	var mat = ShaderMaterial.new()
+	mat.shader = shader
+	_material = mat
+	var colors := PackedColorArray()
+	for c in palette:
+		colors.append(c)
+	mat.set_shader_parameter("palette", colors)
+	_texture_rect.material = mat
+
+## Audio comes from an AudioStreamGenerator that pulls samples from the
+## interpreter's synthesizer every frame, so the song is timed by the audio clock.
+func _setup_audio() -> void:
+	var gen = AudioStreamGenerator.new()
+	gen.mix_rate = interpreter.sound.mix_rate
+	gen.buffer_length = 0.15
+	_audio = AudioStreamPlayer.new()
+	_audio.stream = gen
+	add_child(_audio)
+	_audio.play()
+	_playback = _audio.get_stream_playback()
+	# The dummy driver (no audio device, --headless) never pulls samples: then the
+	# interpreter advances the sound itself so "sound done" flags still arrive
+	interpreter.audio_driven = _playback != null and AudioServer.get_driver_name() != "Dummy"
+
+func _feed_audio() -> void:
+	if _playback == null:
+		return
+	var n = _playback.get_frames_available()
+	if n > 0:
+		_playback.push_buffer(interpreter.sound.mix(n))
+
+func _process(delta: float) -> void:
+	if interpreter == null:
+		return
+	_feed_audio()
+	if interpreter.tick(delta):
+		_dirty = true
+	if _shake_time > 0.0:
+		_shake_time -= delta
+		_texture_rect.position = Vector2(randf_range(-6, 6), randf_range(-4, 4)) if _shake_time > 0.0 else Vector2.ZERO
+	if _dirty:
+		_dirty = false
+		_present()
+
+func _present() -> void:
+	_update_hires()
+	var fb = interpreter.render_screen()
+	var img = Image.create_from_data(AGIInterpreter.SCREEN_W, AGIInterpreter.SCREEN_H, false, Image.FORMAT_R8, fb)
+	if _texture == null:
+		_texture = ImageTexture.create_from_image(img)
+		_texture_rect.texture = _texture
+	else:
+		_texture.update(img)
+
+func _update_hires() -> void:
+	_material.set_shader_parameter("game_top", interpreter.game_row * 8.0 / AGIInterpreter.SCREEN_H)
+	if interpreter.hires_version == _hi_version:
+		return
+	_hi_version = interpreter.hires_version
+	var hi: PackedByteArray = interpreter.shown_hi
+	if hi.is_empty():
+		_material.set_shader_parameter("use_hi", false)
+		return
+	var s = interpreter.hires_scale
+	var img = Image.create_from_data(AGIInterpreter.SCRIPT_WIDTH * s, AGIInterpreter.SCRIPT_HEIGHT * s, false, Image.FORMAT_R8, hi)
+	if _hi_texture == null or _hi_texture.get_size() != Vector2(img.get_size()):
+		_hi_texture = ImageTexture.create_from_image(img)
+		_material.set_shader_parameter("hi_tex", _hi_texture)
+	else:
+		_hi_texture.update(img)
+	_material.set_shader_parameter("use_hi", true)
+	_material.set_shader_parameter("game_height", float(AGIInterpreter.SCRIPT_HEIGHT) / AGIInterpreter.SCREEN_H)
+
+func _on_quit() -> void:
+	interpreter = null
+	game_exited.emit()
+
+func _gui_input(event: InputEvent) -> void:
+	_handle_key(event)
+
+func _unhandled_input(event: InputEvent) -> void:
+	_handle_key(event)
+
+func _handle_key(event: InputEvent) -> void:
+	if interpreter == null or not (event is InputEventKey) or not event.pressed:
+		return
+	var code = key_to_agi(event)
+	if code != 0:
+		interpreter.push_key(code)
+		_dirty = true
+	get_viewport().set_input_as_handled()
+
+## Map a Godot key event to an AGI (PC BIOS) key code.
+static func key_to_agi(e: InputEventKey) -> int:
+	match e.keycode:
+		KEY_UP, KEY_KP_8: return AGIInterpreter.AGI_KEY_UP
+		KEY_DOWN, KEY_KP_2: return AGIInterpreter.AGI_KEY_DOWN
+		KEY_LEFT, KEY_KP_4: return AGIInterpreter.AGI_KEY_LEFT
+		KEY_RIGHT, KEY_KP_6: return AGIInterpreter.AGI_KEY_RIGHT
+		KEY_HOME, KEY_KP_7: return AGIInterpreter.AGI_KEY_UP_LEFT
+		KEY_PAGEUP, KEY_KP_9: return AGIInterpreter.AGI_KEY_UP_RIGHT
+		KEY_END, KEY_KP_1: return AGIInterpreter.AGI_KEY_DOWN_LEFT
+		KEY_PAGEDOWN, KEY_KP_3: return AGIInterpreter.AGI_KEY_DOWN_RIGHT
+		KEY_KP_5, KEY_CLEAR: return AGIInterpreter.AGI_KEY_STATIONARY
+		KEY_ENTER, KEY_KP_ENTER: return AGIInterpreter.AGI_KEY_ENTER
+		KEY_ESCAPE: return AGIInterpreter.AGI_KEY_ESCAPE
+		KEY_BACKSPACE: return AGIInterpreter.AGI_KEY_BACKSPACE
+		KEY_TAB: return 0x09
+	if e.keycode >= KEY_F1 and e.keycode <= KEY_F10:
+		return (0x3B + (e.keycode - KEY_F1)) << 8
+	if e.keycode >= KEY_A and e.keycode <= KEY_Z:
+		var letter = e.keycode - KEY_A
+		if e.ctrl_pressed:
+			return letter + 1
+		if e.alt_pressed:
+			# BIOS scan codes for Alt+letter
+			const SCAN = [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+				0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C]
+			return SCAN[letter] << 8
+	if e.unicode > 0 and e.unicode < 0x80:
+		return e.unicode
+	return 0
