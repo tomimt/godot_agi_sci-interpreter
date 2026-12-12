@@ -2395,7 +2395,8 @@ func _build_menu_overlay() -> void:
 		width = maxi(width, it.text.length())
 	var mcol = mini(menus[_menu_cur].col, TEXT_COLS - width - 1)
 	var row = status_row + 2
-	menu_box = {"x": (mcol - 1) * 8, "y": (row - 1) * 8 + 4, "w": (width + 2) * 8, "h": (items.size() + 1) * 8}
+	# The box starts right under the menu bar
+	menu_box = {"x": (mcol - 1) * 8, "y": (row - 1) * 8, "w": (width + 2) * 8, "h": (items.size() + 1) * 8 + 4}
 	for k in range(items.size()):
 		var it = items[k]
 		var fg = 0 if it.enabled else 8
