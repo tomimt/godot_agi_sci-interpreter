@@ -179,6 +179,8 @@ func _process(delta: float) -> void:
 	_feed_audio()
 	if interpreter.tick(delta):
 		_dirty = true
+	if interpreter == null:
+		return # the game quit during this tick (_on_quit)
 	if _shake_time > 0.0:
 		_shake_time -= delta
 		_texture_rect.position = Vector2(randf_range(-6, 6), randf_range(-4, 4)) if _shake_time > 0.0 else Vector2.ZERO

@@ -1,7 +1,7 @@
 extends Node2D
 
 var image_list = []
-var view_list = []
+var resources: AGIResources # the loaded game's resources (v2 or v3)
 var object_list = [] # Stores {id, room} from OBJECT file
 var image_index = 0
 var current_game_dir = "res://agi_data"
@@ -84,7 +84,6 @@ func setup_ui():
 			return
 		current_game_dir = path
 		image_list.clear()
-		view_list.clear()
 		image_index = 0
 		try_load_images()
 	)
@@ -173,180 +172,45 @@ func delayed_init():
 	print("delayed_init() completed")
 
 func try_load_images():
-	print("try_load_images() starting")
-	
-	var picdir_path = current_game_dir + "/PICDIR"
-	print("Checking for: %s" % picdir_path)
-	if not FileAccess.file_exists(picdir_path):
-		printerr("PICDIR not found at: %s" % picdir_path)
+	# Resources come from AGIResources, which reads both v2 (PICDIR, VOL.n) and
+	# v3 (<prefix>DIR, <prefix>VOL.n, compressed) games
+	resources = AGIResources.new()
+	if not AGIResources.is_game_dir(current_game_dir) or not resources.open(current_game_dir):
+		printerr("No AGI game found in: %s" % current_game_dir)
+		resources = null
 		return
-	
-	print("PICDIR exists, opening...")
-	var file = FileAccess.open(picdir_path, FileAccess.READ)
-	if file == null:
-		printerr("Failed to open PICDIR")
-		return
-	
-	print("PICDIR opened, reading entries...")
-	
-	var id = 0
-	var read_count = 0
-	while id < 256:
-		var b1 = file.get_8()
-		if file.eof_reached():
-			break
-			
-		var b2 = file.get_8()
-		if file.eof_reached(): break
-		
-		var b3 = file.get_8()
-		if file.eof_reached(): break
-		
-		read_count += 1
-		
-		var vol_num = (b1 & 0xF0) >> 4
-		var offset = ((b1 & 0x0F) << 16) | (b2 << 8) | b3
-		
-		if not (vol_num == 15 and offset == 0xFFFFF):
-			image_list.append({"vol": vol_num, "off": offset, "id": id})
-		
-		id += 1
-	
-	file.close()
-	print("Read %d entries, loaded %d images" % [read_count, image_list.size()])
-	
-	# Load VIEWDIR
-	load_view_dir()
-	
-	# Load OBJECT file
-	load_objects()
-	
+	for i in resources.pic_dir.size():
+		if resources.has_picture(i):
+			image_list.append({"id": i})
+	object_list.clear()
+	for i in resources.object_rooms.size():
+		object_list.append({"id": i, "room": resources.object_rooms[i]})
+	print("Loaded %d pictures, %d objects" % [image_list.size(), object_list.size()])
+
 	# Setup Objects Container
 	if has_node("Renderer"):
 		if objects_container: objects_container.queue_free()
 		objects_container = Node2D.new()
 		$Renderer.add_child(objects_container)
-	
+
 	if image_list.size() > 0:
-		print("Showing first image")
 		show_image_by_index(0)
 	else:
 		printerr("No images found!")
 
-func load_view_dir():
-	var viewdir_path = current_game_dir + "/VIEWDIR"
-	if not FileAccess.file_exists(viewdir_path): return
-	
-	var file = FileAccess.open(viewdir_path, FileAccess.READ)
-	if file == null: return
-	
-	var id = 0
-	while id < 256:
-		var b1 = file.get_8()
-		if file.eof_reached(): break
-		var b2 = file.get_8()
-		var b3 = file.get_8()
-		
-		var vol_num = (b1 & 0xF0) >> 4
-		var offset = ((b1 & 0x0F) << 16) | (b2 << 8) | b3
-		
-		if not (vol_num == 15 and offset == 0xFFFFF):
-			view_list.append({"vol": vol_num, "off": offset, "id": id})
-		id += 1
-	file.close()
-	print("Loaded %d view definitions" % view_list.size())
-
-func load_objects():
-	object_list.clear()
-	var obj_path = current_game_dir + "/OBJECT"
-	if not FileAccess.file_exists(obj_path): return
-	
-	var file = FileAccess.open(obj_path, FileAccess.READ)
-	var data = file.get_buffer(file.get_length())
-	file.close()
-	
-	# Decrypt "Avis Durgan"
-	var key = "Avis Durgan".to_ascii_buffer()
-	for i in range(data.size()):
-		data[i] ^= key[i % key.size()]
-		
-	# Parse
-	# Byte 0-1: Offset of start of object names
-	# Byte 2: Max animated objects
-	# Entries start at byte 3. Each entry is 3 bytes (standard AGI v2)
-	# Entry: [NameOffset_Lo, NameOffset_Hi, RoomNum]
-	
-	if data.size() < 3: return
-	var entry_start = 3
-	var _max_anim = data[2] # Unused here
-	
-	# Heuristic: Read until we hit the name section or end
-	var name_section_offset = (data[1] << 8) | data[0]
-	var num_objects = (name_section_offset - entry_start) / 3
-	
-	for i in range(num_objects):
-		var idx = entry_start + i * 3
-		if idx + 2 >= data.size(): break
-		var room = data[idx + 2]
-		object_list.append({"id": i, "room": room})
-	
-	print("Loaded %d objects from OBJECT file" % object_list.size())
-
 func show_image_by_index(idx: int):
-	print("show_image_by_index(%d)" % idx)
 	if idx < 0 or idx >= image_list.size():
 		printerr("Invalid index: %d" % idx)
 		return
-	
 	image_index = idx
 	var img_info = image_list[idx]
-	print("  Loading image %d from VOL.%d at 0x%X" % [img_info.id, img_info.vol, img_info.off])
-	
-	var vol_path = current_game_dir + "/VOL.%d" % img_info.vol
-	if not FileAccess.file_exists(vol_path):
-		printerr("  Volume not found: %s" % vol_path)
+	var img_data = resources.get_picture(img_info.id)
+	print("Picture %d: %d bytes" % [img_info.id, img_data.size()])
+	if img_data.is_empty():
 		return
-	
-	print("  Opening volume...")
-	var file = FileAccess.open(vol_path, FileAccess.READ)
-	if file == null:
-		printerr("  Failed to open: %s" % vol_path)
-		return
-	
-	print("  Seeking to 0x%X..." % img_info.off)
-	file.seek(img_info.off)
-	
-	# Read header
-	var sig = file.get_16()
-	var res_id = file.get_8()
-	var size = file.get_16()
-	
-	print("  Sig: 0x%04X | ResID: %d | Size: %d" % [sig, res_id, size])
-	
-	if size > 10000:
-		size = ((size & 0xFF) << 8) | (size >> 8)
-		print("  Size reversed to: %d" % size)
-	
-	if size == 0 or size > 100000:
-		printerr("  Invalid size: %d" % size)
-		file.close()
-		return
-	
-	print("  Reading %d bytes..." % size)
-	var img_data = file.get_buffer(size)
-	file.close()
-	
-	if img_data.size() != size:
-		printerr("  Read mismatch: got %d, expected %d" % [img_data.size(), size])
-		return
-	
-	print("  Got %d bytes, first: 0x%02X" % [img_data.size(), img_data[0] if img_data.size() > 0 else 0])
-	
 	if has_node("Renderer"):
-		print("  Sending to Renderer...")
 		$Renderer.set_data(img_data)
 		show_room_objects(img_info.id) # Show objects for this room
-		print("  Done")
 	else:
 		printerr("  Renderer node not found!")
 
@@ -393,32 +257,9 @@ func show_room_objects(room_idx: int):
 					y_pos += 20
 
 func load_view_resource(view_id: int) -> PackedByteArray:
-	# Find view in list
-	var view_entry = null
-	for v in view_list:
-		if v.id == view_id:
-			view_entry = v
-			break
-	
-	if view_entry == null: return PackedByteArray()
-	
-	var vol_path = current_game_dir + "/VOL.%d" % view_entry.vol
-	if not FileAccess.file_exists(vol_path): return PackedByteArray()
-	
-	var file = FileAccess.open(vol_path, FileAccess.READ)
-	if file == null: return PackedByteArray()
-	
-	file.seek(view_entry.off)
-	var sig = file.get_16() # 0x1234 signature usually
-	var vol_res_id = file.get_8()
-	var size = file.get_16()
-	
-	# Handle size endianness if needed (same logic as pics)
-	if size > 10000: size = ((size & 0xFF) << 8) | (size >> 8)
-	
-	var data = file.get_buffer(size)
-	file.close()
-	return data
+	if resources == null or not resources.has_view(view_id):
+		return PackedByteArray()
+	return resources.get_view_data(view_id)
 
 func _input(event: InputEvent):
 	if game_layer:

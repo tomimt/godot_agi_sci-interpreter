@@ -23,27 +23,110 @@ var _volumes := {} # vol number -> PackedByteArray
 var _logic_cache := {}
 var _view_cache := {}
 
+## AGI version: 2, or 3 for games with one combined directory file (DOS
+## <prefix>DIR, Amiga "dirs") and <prefix>VOL.n volumes holding compressed
+## resources (Manhunter, Gold Rush, ...)
+var version := 2
+## v3 file name prefix ("MH" for MHDIR / MHVOL.0), empty for v2 and Amiga
+var v3_prefix := ""
+## v3 directory file name ("MHDIR" or "dirs")
+var v3_dir_file := ""
+## Game files read from Amiga .adf images (lowercase name -> bytes); empty
+## when the files are read from the folder itself
+var _files := {}
+
 func open(dir: String) -> bool:
 	game_dir = dir
-	logic_dir = _read_dir("LOGDIR")
-	pic_dir = _read_dir("PICDIR")
-	view_dir = _read_dir("VIEWDIR")
-	sound_dir = _read_dir("SNDDIR")
+	_volumes = {}
+	_logic_cache = {}
+	_view_cache = {}
+	_files = {}
+	var names: PackedStringArray
+	if not AmigaDisk.find_images(dir).is_empty():
+		_files = AmigaDisk.load_files(dir)
+		names = PackedStringArray(_files.keys())
+	else:
+		var da = DirAccess.open(dir)
+		names = da.get_files() if da else PackedStringArray()
+	v3_dir_file = find_v3_dir(names)
+	v3_prefix = ""
+	if v3_dir_file != "":
+		version = 3
+		if v3_dir_file.to_upper() != "DIRS":
+			v3_prefix = v3_dir_file.substr(0, v3_dir_file.length() - 3)
+		# Header: four u16 offsets to the logic, picture, view and sound directories
+		var data = _read_file(v3_dir_file)
+		if data.size() < 8:
+			printerr("[AGI] %s is too short" % v3_dir_file)
+			return false
+		var offs = []
+		for i in range(4):
+			offs.append(data.decode_u16(i * 2))
+		offs.append(data.size())
+		var dirs = []
+		for i in range(4):
+			var start = mini(offs[i], data.size())
+			# Sections are in file order, so a section ends where the next one starts
+			var end = data.size()
+			for o in offs:
+				if o > start and o < end:
+					end = o
+			dirs.append(_parse_dir(data.slice(start, end)))
+		logic_dir = dirs[0]
+		pic_dir = dirs[1]
+		view_dir = dirs[2]
+		sound_dir = dirs[3]
+	else:
+		version = 2
+		logic_dir = _read_dir("LOGDIR")
+		pic_dir = _read_dir("PICDIR")
+		view_dir = _read_dir("VIEWDIR")
+		sound_dir = _read_dir("SNDDIR")
 	if logic_dir.is_empty():
 		printerr("[AGI] LOGDIR not found in ", dir)
 		return false
+	print("[AGI] v%d game%s: %d logics, %d pictures, %d views, %d sounds" % [version,
+		" (" + v3_dir_file + (", from .adf images" if not _files.is_empty() else "") + ")" if version == 3 else "",
+		logic_dir.size(), pic_dir.size(), view_dir.size(), sound_dir.size()])
 	_load_objects()
 	_load_words()
 	return true
 
+## The directory file of a v3 game among the file names: "MHDIR" (DOS, comes
+## with MHVOL.0) or "dirs" (Amiga, with vol.0); "" if there is none.
+static func find_v3_dir(names: PackedStringArray) -> String:
+	var upper := {}
+	for f in names:
+		upper[f.to_upper()] = true
+	for f in names:
+		var up = f.to_upper()
+		if up == "DIRS" and upper.has("VOL.0"):
+			return f
+		if up.ends_with("DIR") and up.length() > 3 and not up in ["LOGDIR", "PICDIR", "VIEWDIR", "SNDDIR"]:
+			if upper.has(up.substr(0, up.length() - 3) + "VOL.0"):
+				return f
+	return ""
+
+## True if dir holds an AGI game: v2 LOGDIR, a v3 directory file, or Amiga
+## .adf disk images
+static func is_game_dir(dir: String) -> bool:
+	if FileAccess.file_exists(dir.path_join("LOGDIR")) or not AmigaDisk.find_images(dir).is_empty():
+		return true
+	var da = DirAccess.open(dir)
+	return da != null and find_v3_dir(da.get_files()) != ""
+
 func _read_file(file_name: String) -> PackedByteArray:
+	if not _files.is_empty():
+		return _files.get(file_name.to_lower(), PackedByteArray())
 	var path = game_dir.path_join(file_name)
 	if not FileAccess.file_exists(path):
 		return PackedByteArray()
 	return FileAccess.get_file_as_bytes(path)
 
 func _read_dir(file_name: String) -> Array:
-	var data = _read_file(file_name)
+	return _parse_dir(_read_file(file_name))
+
+func _parse_dir(data: PackedByteArray) -> Array:
 	var entries = []
 	for i in range(data.size() / 3):
 		var b1 = data[i * 3]
@@ -59,20 +142,147 @@ func _read_dir(file_name: String) -> Array:
 
 func _volume(vol: int) -> PackedByteArray:
 	if not _volumes.has(vol):
-		_volumes[vol] = _read_file("VOL.%d" % vol)
+		_volumes[vol] = _read_file("%sVOL.%d" % [v3_prefix, vol])
 	return _volumes[vol]
 
+## Set by _read_resource: the last resource was LZW-compressed (v3). Such
+## logics keep their messages unencrypted.
+var _last_lzw := false
+
 func _read_resource(dir: Array, nr: int) -> PackedByteArray:
+	_last_lzw = false
 	if nr < 0 or nr >= dir.size() or dir[nr] == null:
 		return PackedByteArray()
 	var entry: Vector2i = dir[nr]
 	var vol = _volume(entry.x)
 	var off = entry.y
-	if off + 5 > vol.size() or vol[off] != 0x12 or vol[off + 1] != 0x34:
-		printerr("[AGI] Bad resource header at VOL.%d:%X" % [entry.x, off])
+	var header = 7 if version == 3 else 5
+	if off + header > vol.size() or vol[off] != 0x12 or vol[off + 1] != 0x34:
+		printerr("[AGI] Bad resource header at %sVOL.%d:%X" % [v3_prefix, entry.x, off])
 		return PackedByteArray()
 	var size = vol[off + 3] | (vol[off + 4] << 8)
-	return vol.slice(off + 5, off + 5 + size)
+	if version == 2:
+		return vol.slice(off + 5, off + 5 + size)
+	# v3 header: 12 34, vol (bit 7 = picture packing), u16 size, u16 packed size
+	var packed_size = vol[off + 5] | (vol[off + 6] << 8)
+	var packed = vol.slice(off + 7, off + 7 + packed_size)
+	if vol[off + 2] & 0x80:
+		return unpack_v3_picture(packed)
+	if size == packed_size:
+		return packed
+	_last_lzw = true
+	return lzw_expand(packed, size)
+
+## v3 picture packing (ScummVM PictureMgr::convertV3Pic): the color byte after
+## F0/F2 is stored as one nibble, which shifts the stream after it by half a byte.
+static func unpack_v3_picture(data: PackedByteArray) -> PackedByteArray:
+	var out := PackedByteArray()
+	var mode := false
+	var old := 0
+	var i := 0
+	while i < data.size():
+		var d = data[i]
+		i += 1
+		var x = (((d & 0xF0) >> 4) | ((old & 0x0F) << 4)) if mode else d
+		out.append(x)
+		if x == 0xFF:
+			break
+		if x == 0xF0 or x == 0xF2:
+			if mode:
+				out.append(d & 0x0F)
+			else:
+				if i >= data.size():
+					break
+				d = data[i]
+				i += 1
+				out.append((d & 0xF0) >> 4)
+			mode = not mode
+		old = d
+	return out
+
+## AGI v3 LZW (ScummVM engines/agi/lzw.cpp): codes are read LSB first, start at
+## 9 bits and grow up to 11; 0x100 resets the table and 0x101 ends the data.
+static func lzw_expand(input: PackedByteArray, out_len: int) -> PackedByteArray:
+	var out := PackedByteArray()
+	var prefix := PackedInt32Array()
+	prefix.resize(4096)
+	var append_char := PackedByteArray()
+	append_char.resize(4096)
+	var pos := 0
+	var bit_buf := 0
+	var bit_count := 0
+	var bits := 9
+	var max_code := (1 << bits) - 2
+	var next := 257
+	var stack := PackedByteArray()
+	var old := 0
+	var c := 0
+	var new_code := 0
+	# The code reader is written out inline at each use: GDScript lambdas
+	# can't modify captured locals.
+	while bit_count <= 24:
+		bit_buf |= (input[pos] if pos < input.size() else 0) << bit_count
+		pos += 1
+		bit_count += 8
+	old = bit_buf & ((1 << bits) - 1)
+	bit_buf >>= bits
+	bit_count -= bits
+	c = old
+	while bit_count <= 24:
+		bit_buf |= (input[pos] if pos < input.size() else 0) << bit_count
+		pos += 1
+		bit_count += 8
+	new_code = bit_buf & ((1 << bits) - 1)
+	bit_buf >>= bits
+	bit_count -= bits
+	while out.size() < out_len and new_code != 0x101:
+		if new_code == 0x100:
+			next = 258
+			bits = 9
+			max_code = (1 << bits) - 2
+			while bit_count <= 24:
+				bit_buf |= (input[pos] if pos < input.size() else 0) << bit_count
+				pos += 1
+				bit_count += 8
+			old = bit_buf & ((1 << bits) - 1)
+			bit_buf >>= bits
+			bit_count -= bits
+			c = old
+			out.append(c & 0xFF)
+		else:
+			stack.clear()
+			var code = new_code
+			if new_code >= next:
+				# Code not in the table yet: it is old's string plus its first char
+				stack.append(c)
+				code = old
+			var guard = 0
+			while code > 255 and guard < 4096:
+				stack.append(append_char[code])
+				code = prefix[code]
+				guard += 1
+			stack.append(code)
+			c = code
+			for k in range(stack.size() - 1, -1, -1):
+				out.append(stack[k])
+			if next > max_code and bits < 11:
+				bits += 1
+				max_code = (1 << bits) - 2
+			if next < 4096:
+				prefix[next] = old
+				append_char[next] = c
+			next += 1
+			old = new_code
+		while bit_count <= 24:
+			bit_buf |= (input[pos] if pos < input.size() else 0) << bit_count
+			pos += 1
+			bit_count += 8
+		new_code = bit_buf & ((1 << bits) - 1)
+		bit_buf >>= bits
+		bit_count -= bits
+	if out.size() > out_len:
+		out.resize(out_len)
+	return out
 
 func has_logic(nr: int) -> bool:
 	return nr >= 0 and nr < logic_dir.size() and logic_dir[nr] != null
@@ -89,6 +299,10 @@ func get_picture(nr: int) -> PackedByteArray:
 func has_sound(nr: int) -> bool:
 	return nr >= 0 and nr < sound_dir.size() and sound_dir[nr] != null
 
+## Raw (decompressed) VIEW resource bytes
+func get_view_data(nr: int) -> PackedByteArray:
+	return _read_resource(view_dir, nr)
+
 ## Raw SOUND resource: 4 u16 channel offsets, then 5-byte notes per channel
 func get_sound(nr: int) -> PackedByteArray:
 	return _read_resource(sound_dir, nr)
@@ -99,6 +313,7 @@ func get_logic(nr: int) -> Dictionary:
 	if _logic_cache.has(nr):
 		return _logic_cache[nr]
 	var data = _read_resource(logic_dir, nr)
+	var lzw = _last_lzw
 	if data.size() < 2:
 		return {}
 	var bytecode_size = data.decode_u16(0)
@@ -109,8 +324,9 @@ func get_logic(nr: int) -> Dictionary:
 		var offsets_pos = msg_pos + 3
 		var strings_pos = offsets_pos + count * 2
 		# Messages are XOR-encrypted with the key, starting from the first string
+		# (LZW-compressed v3 logics store them in plain text)
 		var key = XOR_KEY.to_ascii_buffer()
-		for i in range(strings_pos, data.size()):
+		for i in range(strings_pos, strings_pos if lzw else data.size()):
 			data[i] ^= key[(i - strings_pos) % key.size()]
 		for i in range(count):
 			var rel = data.decode_u16(offsets_pos + i * 2)
@@ -198,12 +414,14 @@ func _load_objects() -> void:
 		for i in range(data.size()):
 			data[i] ^= key[i % key.size()]
 	max_animated_objects = data[2]
-	var count = data.decode_u16(0) / 3
+	# Entries are 3 bytes (name offset, room), padded to 4 on the Amiga
+	var pad = 4 if is_amiga() else 3
+	var count = data.decode_u16(0) / pad
 	for i in range(count):
-		var so = 3 + i * 3
+		var so = pad + i * pad
 		if so + 2 >= data.size():
 			break
-		var name_off = data.decode_u16(so) + 3
+		var name_off = data.decode_u16(so) + pad
 		var end = name_off
 		while end < data.size() and data[end] != 0:
 			end += 1
@@ -257,3 +475,8 @@ static func _bytes_to_string(bytes: PackedByteArray) -> String:
 	for b in bytes:
 		s += char(b)
 	return s
+
+## True for the Amiga version of a game (read from .adf images, or a v3 game
+## whose directory file is the Amiga "dirs")
+func is_amiga() -> bool:
+	return not _files.is_empty() or v3_dir_file.to_upper() == "DIRS"

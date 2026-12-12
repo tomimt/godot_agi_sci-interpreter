@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-A Godot 4 (GDScript) viewer/emulator for Sierra **AGI** (Adventure Game Interpreter, v2) game resources. Right now it:
+A Godot 4 (GDScript) viewer/emulator for Sierra **AGI** (Adventure Game Interpreter, v2 and v3) game resources. Right now it:
 
 - reads `PICDIR` / `VIEWDIR` / `OBJECT` and pulls resources out of `VOL.n` files
 - renders AGI **PICTURE** resources (vector drawing commands) to an `Image`, with optional high-res "smooth" upscaling
@@ -27,22 +27,23 @@ In the picture browser, room objects are placed by heuristics, not by game logic
 
 - `agi_data/` holds a real AGI game's files (`PICDIR`, `VIEWDIR`, `LOGDIR`, `SNDDIR`, `OBJECT`, `WORDS.TOK`, `VOL.0`–`VOL.2`, …). It is the default load path (`res://agi_data`).
 - It is **gitignored on purpose** (copyrighted game data). Never commit it, and don't copy its bytes into source or docs.
-- The "Select Game Folder" button loads any other AGI v2 game directory from disk at runtime.
+- The "Select Game Folder" button loads any other AGI v2 or v3 game directory from disk at runtime, including a folder of Amiga `.adf` disk images (files are read straight from the images).
 
 ## Files
 
 | File | Role |
 |---|---|
-| `Main.gd` | Entry point. Builds the UI in code (no UI scenes), parses `PICDIR`/`VIEWDIR`, decrypts and parses `OBJECT`, reads resources from `VOL.n`, hands picture bytes to `$Renderer.set_data()`, spawns `AGIView` nodes for ego (view 0) and room objects, and handles ←/→ navigation. |
+| `Main.gd` | Entry point. Builds the UI in code (no UI scenes), opens the game folder with `AGIResources` (`resources`), hands picture bytes to `$Renderer.set_data()`, spawns `AGIView` nodes for ego (view 0) and room objects, and handles ←/→ navigation. |
 | `AGIPictureRenderer.gd` | Picture browser's renderer (`Sprite2D`). Runs `AGIPictureDecoder` (1x) or `AGIHiresPicture` (2x/4x), turns the index buffers into `image` (visual) and `priority_image` with the chosen palette, plus click-to-inspect debug tooling. |
 | `AGIView.gd` | `Node2D` that decodes one VIEW loop/cel into a `Sprite2D` texture. Has its own copy of the EGA palette. |
 | `AGIReader.gd` | Small little-endian `FileAccess` wrapper (`class_name AGIReader`). **Unused at the moment**: `Main.gd` reads files directly. |
-| `agi/AGIResources.gd` | `class_name AGIResources`. Opens a game dir: directory files, cached `VOL.n` reads, `get_logic` (code + decrypted messages), `get_view` (decoded, pre-mirrored cels), `get_picture`, OBJECT names/rooms, WORDS.TOK dictionary. |
+| `agi/AGIResources.gd` | `class_name AGIResources`. Opens a game dir: directory files, cached `VOL.n` reads (v2), or for v3 (`version = 3`, found by `find_v3_dir()`) one `<prefix>DIR` (Amiga: `dirs`, no prefix) with four u16 offsets to the logic/picture/view/sound sections and `<prefix>VOL.n` volumes with 7-byte headers and compressed resources (`lzw_expand()`, `unpack_v3_picture()`; LZW-compressed logics keep plain-text messages), files from `.adf` images through `AmigaDisk` (`is_amiga()`: OBJECT entries are padded to 4 bytes), `get_logic` (code + decrypted messages), `get_view` (decoded, pre-mirrored cels), `get_picture`, OBJECT names/rooms, WORDS.TOK dictionary. |
 | `agi/AGIOpcodes.gd` | Tables of v2 action commands (`COMMANDS`) and test commands (`TESTS`) as `[name, argtypes]`, from ScummVM `opcodes.cpp`. |
 | `agi/AGIInterpreter.gd` | `class_name AGIInterpreter` (~2300 lines). The game VM, following ScummVM's `interpretCycle`: logic execution with an explicit call stack (`_stack_logic`/`_stack_ip`) so blocking commands (print, menus, get.string, …) suspend and resume on a later `tick()`. Also motion, collision, priority/control lines, sprite compositing, text windows, status line, parser, menus, inventory. Output: `render_screen()` returns a 320×200 palette-index buffer. Input: `push_key(code)` with PC BIOS key codes (`AGI_KEY_*`). |
 | `agi/AGIPictureDecoder.gd` | `class_name AGIPictureDecoder`. Pixel-exact picture decoder into 160×168 index buffers (the `_c_*` functions). Used by the interpreter and by the classic renderer path. |
 | `agi/AGIHiresPicture.gd` | `class_name AGIHiresPicture`, extends `AGIPictureDecoder`. Runs the exact decode and, through hooks on `_c_put`/`_c_line`/`_c_fill`/line and plot commands, also draws a `scale`× visual index buffer `hi_buf` with smoothed lines. Used by the browser at 2x/4x and by the game when `hires_scale > 1`. |
 | `agi/AGISound.gd` | `class_name AGISound`. Synthesizer for AGI v2 SOUND resources (SN76496 layout: 4 voices, 5-byte notes, durations in 1/60 s). `Mode.PC_SPEAKER` plays voice 0 at fixed volume and `Mode.TANDY` plays all voices with attenuation and an LFSR noise channel. `mix(frames)` renders audio and `advance(seconds)` steps silently. `finished` is raised when a sound ends. The interpreter sets var 22 to 1 (PC) or 3 (Tandy). `AGIGame` feeds an `AudioStreamGenerator` from `mix()`; with the dummy audio driver, the interpreter advances the sound itself. |
+| `agi/AmigaDisk.gd` | `class_name AmigaDisk`. Reads files from Amiga `.adf` images (AmigaDOS OFS/FFS, 512-byte blocks, root block at the middle of the disk). `load_files(dir)` returns every file on the folder's images by lowercase name; when disks share a name, the image with the fewest `[...]` dump tags wins. |
 | `agi/AGIFont.gd` | 8×8 bitmap font (public domain `font8x8_basic`; bit 0 = leftmost pixel). |
 | `agi/AGIGame.gd` | `class_name AGIGame` (`Control`). Hosts a running game: ticks the interpreter, uploads the index buffer as an R8 texture colored by a palette shader, keeps 4:3, maps Godot key events to AGI codes. Emits `game_exited` on quit. With `hires_text`, the interpreter (`hires_text`) draws only the cell backgrounds of printable ASCII characters and lists them in `text_glyphs` (top-left fb index → `Vector2i(char, fg)`); boxes drawn later erase the characters they cover. The inner `TextOverlay` control draws them with a monospace `SystemFont` (Consolas and similar), sized to the cell and stretched up to 1.5× wide. `Main.start_game()` puts it on a `CanvasLayer` and hides the browser UI. |
 | `adl/A2Disk.gd` | `class_name A2Disk`. Apple II 140 KB disk image as a linear DOS-ordered buffer. Reads `.dsk`/`.do` directly and decodes `.nib` (6-and-2 GCR, physical → DOS sector order). `read(track, sector, offset, nsect)` behaves like ScummVM's `DiskImage::createReadStream`. `read_limited(..., limit)` uses only sectors 0..limit-1 of each track (13-sector games on 16-sector images, ScummVM's `sectorLimit`). Also provides `volume` (from the address fields) and `catalog()`. |
@@ -58,7 +59,7 @@ In the picture browser, room objects are placed by heuristics, not by game logic
 ## AGI format notes (as implemented)
 
 - **Directory entries** (`PICDIR`, `VIEWDIR`, …): 3 bytes each. `vol = b1 >> 4`, `offset = ((b1 & 0x0F) << 16) | (b2 << 8) | b3`. `vol == 15 && offset == 0xFFFFF` means the slot is empty. The entry index is the resource id.
-- **VOL resource header**: 5 bytes: signature `0x1234` (u16), vol number (u8), length (u16 LE). `Main.gd` byte-swaps the length if it's > 10000. This is a heuristic workaround, so keep it in mind when debugging bad reads.
+- **VOL resource header**: 5 bytes: signature `0x1234` (u16), vol number (u8), length (u16 LE). v3 adds a u16 packed length (7 bytes). If bit 7 of the vol byte is set, it's a picture whose color byte after `F0`/`F2` is stored as one nibble. Otherwise, if the lengths differ, it's LZW (9 to 11 bit codes, LSB first, `0x100` reset, `0x101` end).
 - **OBJECT**: XOR-encrypted with `"Avis Durgan"`. Header: u16 offset of the names section, then u8 max animated objects. Then 3-byte entries `[name_lo, name_hi, room]`.
 - **PICTURE opcodes** (`AGIPictureDecoder.decode`): `F0` visual color, `F1` visual off, `F2` priority color, `F3` priority off, `F4` Y-corner, `F5` X-corner, `F6` absolute lines, `F7` relative lines, `F8` flood fill, `F9` pen size/style, `FA` plot, `FF` end. Bytes ≥ `0xF0` are always opcodes. Argument parsers stop as soon as they meet one.
 - Picture is **160×168** logical pixels (`WIDTH`, `AGI_HEIGHT`). The image buffer is 160×200 (`HEIGHT`). Fills are clamped to row 168.
@@ -70,7 +71,7 @@ In the picture browser, room objects are placed by heuristics, not by game logic
 - There are two render paths in `render_image()`:
   - **Classic** (`_render_classic`, the `_c_*` functions): a pixel-exact port of the original interpreter (ScummVM `engines/agi/picture.cpp`). It works on index buffers `vis_buf`/`pri_buf` (160×168) and also tags `pixel_mask` for the debug tools. It is the reference for correct output. Keep it faithful and don't add heuristics here. Result goes through `_buffer_to_image`, then a nearest-neighbour upscale.
   - **High-res** (`smooth_curves && scaler > 1`): `AGIHiresPicture`. It works on index buffers, not `Image`s, which keeps it fast (about 0.3 s at 2x, 0.8 s at 4x for a KQ1 picture). How it works:
-    - Lines are the command's polyline plus Catmull-Rom curves, drawn with a square pen `LINE_WIDTH[scale]` wide and centered on the low-res pixel.
+    - Lines are the command's polyline plus centripetal Catmull-Rom curves, split at corners (turns over 40°, or over 20° next to a segment of 8+ low-res pixels) so straight edges stay straight, drawn with a square pen `LINE_WIDTH[scale]` wide and centered on the low-res pixel.
     - Brush plots are the exact low-res brush drawn as blocks.
     - A hi-res fill runs only when the exact fill does. It may only spread into hi-res pixels whose low-res pixel got the same color or is a line pixel (`pixel_mask`), which stops leaks through gaps in smoothed lines.
     - At the end, any hi-res white pixel whose low-res pixel isn't white is patched from `vis_buf`.

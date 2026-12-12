@@ -16,7 +16,7 @@ extends AGIPictureDecoder
 
 ## Pen width in hi-res pixels, per scale. Thicker seals fill regions more reliably
 ## but looks heavier.
-const LINE_WIDTH = {2: 2, 3: 3, 4: 5}
+const LINE_WIDTH = {2: 2, 3: 3, 4: 3}
 
 var scale := 2
 var hi_buf: PackedByteArray
@@ -116,45 +116,72 @@ func _end_poly():
 	if _c_scr_on and not _poly.is_empty():
 		_hi_polyline(_poly, _c_scr_color)
 
+## A vertex turning more than this is a corner (cosine of the angle)
+const CORNER_COS = 0.766 # 40 degrees
+## Next to a long straight segment, a smaller turn already makes a corner
+const LONG_SEGMENT = 8.0 # low-res pixels
+const LONG_CORNER_COS = 0.94 # 20 degrees
+
 func _hi_polyline(points: Array[Vector2i], color: int) -> void:
 	if points.size() == 1:
 		_hi_segment(_to_pen(Vector2(points[0])), _to_pen(Vector2(points[0])), color)
 		return
-	# Split at sharp corners (more than 60 degrees) so curves don't overshoot them
+	# Split at corners so curves only round off runs of short, gently turning
+	# segments (drawn curves) and keep straight edges and their corners sharp
 	var segment: Array[Vector2i] = [points[0]]
 	for i in range(1, points.size() - 1):
 		segment.append(points[i])
 		var v1 = Vector2(points[i] - points[i - 1])
 		var v2 = Vector2(points[i + 1] - points[i])
-		if v1.length_squared() > 0 and v2.length_squared() > 0 and v1.normalized().dot(v2.normalized()) < 0.5:
+		if v1.length_squared() == 0 or v2.length_squared() == 0:
+			continue
+		var c = v1.normalized().dot(v2.normalized())
+		var long_edge = maxf(v1.length(), v2.length()) >= LONG_SEGMENT
+		if c < CORNER_COS or (long_edge and c < LONG_CORNER_COS):
 			_hi_smooth(segment, color)
 			segment = [points[i]]
 	segment.append(points.back())
 	_hi_smooth(segment, color)
 
 func _hi_smooth(points: Array[Vector2i], color: int) -> void:
+	# Drop repeated points; the curve needs distinct neighbours
 	var pts: Array[Vector2] = []
-	pts.append(Vector2(points[0]))
 	for p in points:
-		pts.append(Vector2(p))
-	pts.append(Vector2(points.back()))
-	# Straight lines between the control points keep the outline closed...
-	for i in range(1, pts.size() - 2):
+		var v = Vector2(p)
+		if pts.is_empty() or pts.back() != v:
+			pts.append(v)
+	if pts.size() == 1:
+		_hi_segment(_to_pen(pts[0]), _to_pen(pts[0]), color)
+		return
+	# Straight lines between the points keep the outline closed...
+	for i in range(pts.size() - 1):
 		_hi_segment(_to_pen(pts[i]), _to_pen(pts[i + 1]), color)
-	# ...and the curve through them rounds it off
-	for i in range(1, pts.size() - 2):
-		var p0 = pts[i - 1]
-		var p1 = pts[i]
-		var p2 = pts[i + 1]
-		var p3 = pts[i + 2]
+	if pts.size() < 3:
+		return
+	# ...and a centripetal Catmull-Rom curve through them rounds it off (it
+	# doesn't overshoot or loop where long and short segments meet). The ends get
+	# mirrored phantom points, so the first and last segments stay nearly straight.
+	var ext: Array[Vector2] = [2.0 * pts[0] - pts[1]]
+	ext.append_array(pts)
+	ext.append(2.0 * pts.back() - pts[pts.size() - 2])
+	for i in range(1, ext.size() - 2):
+		var p0 = ext[i - 1]
+		var p1 = ext[i]
+		var p2 = ext[i + 1]
+		var p3 = ext[i + 2]
+		var t1 = sqrt(maxf(p0.distance_to(p1), 0.001))
+		var t2 = t1 + sqrt(maxf(p1.distance_to(p2), 0.001))
+		var t3 = t2 + sqrt(maxf(p2.distance_to(p3), 0.001))
 		var steps = maxi(4, int((p2 - p1).length() * scale * 2))
 		var last = _to_pen(p1)
 		for j in range(1, steps + 1):
-			var t = float(j) / steps
-			var t2 = t * t
-			var t3 = t2 * t
-			var p = 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
-			var cur = _to_pen(p)
+			var t = lerpf(t1, t2, float(j) / steps)
+			var a1 = p0.lerp(p1, t / t1)
+			var a2 = p1.lerp(p2, (t - t1) / (t2 - t1))
+			var a3 = p2.lerp(p3, (t - t2) / (t3 - t2))
+			var b1 = a1.lerp(a2, t / t2)
+			var b2 = a2.lerp(a3, (t - t1) / (t3 - t1))
+			var cur = _to_pen(b1.lerp(b2, (t - t1) / (t2 - t1)))
 			if cur != last:
 				_hi_segment(last, cur, color)
 				last = cur

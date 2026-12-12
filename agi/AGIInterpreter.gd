@@ -166,6 +166,7 @@ var objs: Array[ScreenObj] = []
 
 var controller_keys: Array = [] # [keycode, slot]
 var controller_occurred := PackedByteArray()
+var _pending_controllers := PackedInt32Array() # pressed during a wait, for the next cycle
 
 var horizon := 36
 var player_control := false
@@ -516,6 +517,9 @@ func _continue_cycle() -> void:
 		break
 	_cycle_active = false
 	controller_occurred.fill(0)
+	for c in _pending_controllers:
+		controller_occurred[c] = 1
+	_pending_controllers.clear()
 	var ego = objs[0]
 	ego.direction = _get_var(V_EGO_DIR)
 	if _get_var(V_SCORE) != _cycle_score or _get_flag(FL_SOUND_ON) != _cycle_sound:
@@ -1962,6 +1966,8 @@ func _begin_wait(state: int, data: Dictionary) -> int:
 func _process_wait_keys() -> void:
 	while wait_state != Wait.NONE and not _key_queue.is_empty():
 		var key = _key_queue.pop_front()
+		if _wait_controller(key):
+			continue
 		match wait_state:
 			Wait.MESSAGE:
 				if key == AGI_KEY_ENTER:
@@ -1985,6 +1991,23 @@ func _process_wait_keys() -> void:
 				_menu_key(key)
 			Wait.SAVE_DIALOG:
 				_save_dialog_key(key)
+
+## Keys mapped by set.key still count while a message window or text input waits
+## (ScummVM runs handleController before the inner loop sees the key). Enter and
+## Esc keep their meaning for the wait. The controller becomes active for the next
+## cycle, so logic 0 sees it: LSL1's Alt-X skips the age quiz that way even when
+## pressed while a message is shown.
+func _wait_controller(key: int) -> bool:
+	if key == AGI_KEY_ENTER or key == AGI_KEY_ESCAPE:
+		return false
+	if wait_state != Wait.MESSAGE and wait_state != Wait.STRING and wait_state != Wait.NUMBER:
+		return false
+	for m in controller_keys:
+		if m[0] == key:
+			if not _pending_controllers.has(m[1]):
+				_pending_controllers.append(m[1])
+			return true
+	return false
 
 func _finish_wait() -> void:
 	var state = wait_state
@@ -2639,6 +2662,7 @@ func _finish_save_dialog(d: Dictionary) -> void:
 	_set_var(V_BORDER_OBJ_NR, 0)
 	_cycle_score = _get_var(V_SCORE)
 	controller_occurred.fill(0)
+	_pending_controllers.clear()
 	_key_queue.clear()
 	if _cycle_active:
 		_push_logic(0)
