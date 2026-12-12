@@ -17,6 +17,15 @@ var sound_mode := AGISound.Mode.TANDY
 ## Draw text with a scalable font at the window's resolution instead of the
 ## 8x8 bitmap font
 var hires_text := false
+var replace_pictures := false # use hr_views/picture_<nr>.* images (AGIResources)
+var replace_views := false # draw sprites from hr_views/view_<nr>.* sheets (AGIResources)
+var _sprite_layer: Control # replaced sprites, between the screen and hi-res text
+var _sprite_nodes: Array = [] # pooled TextureRects, one per replaced sprite
+var _sprite_textures := {} # Image instance id -> ImageTexture
+var _sprite_shader: Shader
+var _mask_texture: ImageTexture
+var _rep_texture: ImageTexture
+var _rep_nr := -1
 
 var interpreter: AGIInterpreter
 var _texture_rect: TextureRect
@@ -93,6 +102,11 @@ func _ready() -> void:
 	aspect.add_child(_texture_rect)
 
 	_build_palette()
+	_sprite_layer = Control.new()
+	_sprite_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_sprite_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_sprite_layer.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	_texture_rect.add_child(_sprite_layer)
 	if hires_text:
 		_text_overlay = TextOverlay.new()
 		var palette = RendererScript.AMIGA_PALETTE if use_enhanced_palette else RendererScript.AGI_PALETTE
@@ -107,6 +121,8 @@ func _ready() -> void:
 	interpreter = AGIInterpreter.new()
 	interpreter.hires_scale = hires_scale
 	interpreter.hires_text = hires_text
+	interpreter.replace_pictures = replace_pictures
+	interpreter.replace_views = replace_views
 	interpreter.sound_mode = sound_mode
 	_setup_audio()
 	interpreter.quit_requested.connect(_on_quit)
@@ -117,24 +133,31 @@ func _ready() -> void:
 ## The screen is uploaded as palette indices (one byte per pixel); this shader
 ## maps them to colors, so switching palettes costs nothing per frame. Pixels
 ## marked HIRES_MARK take their color from the hi-res picture, which covers the
-## game area (game_top..game_top + game_height, as fractions of the screen).
+## game area (game_top..game_top + game_height, as fractions of the screen), or
+## from a replacement picture image (use_rep), which covers the same area.
 const PALETTE_SHADER = """
 shader_type canvas_item;
 uniform vec4 palette[16];
 uniform sampler2D hi_tex : filter_nearest;
 uniform bool use_hi = false;
+uniform sampler2D rep_tex : filter_linear;
+uniform bool use_rep = false;
 uniform float game_top = 0.04;
 uniform float game_height = 0.84;
 void fragment() {
 	int idx = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
+	vec4 color;
 	if (idx >= 16) {
 		idx = 0;
+		vec2 huv = vec2(UV.x, (UV.y - game_top) / game_height);
 		if (use_hi) {
-			vec2 huv = vec2(UV.x, (UV.y - game_top) / game_height);
 			idx = int(texture(hi_tex, huv).r * 255.0 + 0.5);
 		}
+		color = use_rep ? vec4(texture(rep_tex, huv).rgb, 1.0) : palette[idx & 15];
+	} else {
+		color = palette[idx & 15];
 	}
-	COLOR = palette[idx & 15];
+	COLOR = color;
 }
 """
 
@@ -197,6 +220,7 @@ func _present() -> void:
 		_texture_rect.texture = _texture
 	else:
 		_texture.update(img)
+	_update_sprites()
 	if _text_overlay:
 		_text_overlay.glyphs = interpreter.text_glyphs
 		_text_overlay.queue_redraw()
@@ -206,6 +230,8 @@ func _update_hires() -> void:
 	if interpreter.hires_version == _hi_version:
 		return
 	_hi_version = interpreter.hires_version
+	_update_replacement()
+	_material.set_shader_parameter("game_height", float(AGIInterpreter.SCRIPT_HEIGHT) / AGIInterpreter.SCREEN_H)
 	var hi: PackedByteArray = interpreter.shown_hi
 	if hi.is_empty():
 		_material.set_shader_parameter("use_hi", false)
@@ -269,3 +295,78 @@ static func key_to_agi(e: InputEventKey) -> int:
 	if e.unicode > 0 and e.unicode < 0x80:
 		return e.unicode
 	return 0
+
+## Upload the replacement image of the shown picture, if it has one
+func _update_replacement() -> void:
+	var nr = interpreter.shown_pic_image
+	if nr == _rep_nr:
+		return
+	_rep_nr = nr
+	var img: Image = interpreter.res.get_picture_image(nr) if nr >= 0 else null
+	if img == null:
+		_material.set_shader_parameter("use_rep", false)
+		return
+	_rep_texture = ImageTexture.create_from_image(img)
+	_material.set_shader_parameter("rep_tex", _rep_texture)
+	_material.set_shader_parameter("use_rep", true)
+
+## A replaced sprite's image is drawn over its cel's rectangle and shows only
+## where sprite_mask holds its object id, so whatever covers the original
+## sprite (higher priority picture parts, other sprites, text) still covers it.
+const SPRITE_SHADER = """
+shader_type canvas_item;
+uniform sampler2D mask_tex : filter_nearest;
+uniform float obj_id = 0.0;
+uniform vec4 game_rect; // x, top y, width, height in 160x168 game pixels
+void fragment() {
+	vec2 gp = game_rect.xy + UV * game_rect.zw;
+	float m = texture(mask_tex, (floor(gp) + 0.5) / vec2(160.0, 168.0)).r * 255.0;
+	vec4 c = texture(TEXTURE, UV);
+	if (abs(m - obj_id) > 0.5 || c.a < 0.01) {
+		discard;
+	}
+	COLOR = c;
+}
+"""
+
+## Place the replaced sprites the interpreter composed for the shown screen
+func _update_sprites() -> void:
+	var mask: PackedByteArray = interpreter.sprite_mask
+	var sprites: Array = interpreter.shown_sprites if not mask.is_empty() else []
+	if not sprites.is_empty():
+		var img = Image.create_from_data(AGIInterpreter.SCRIPT_WIDTH, AGIInterpreter.SCRIPT_HEIGHT, false, Image.FORMAT_R8, mask)
+		if _mask_texture == null:
+			_mask_texture = ImageTexture.create_from_image(img)
+		else:
+			_mask_texture.update(img)
+		if _sprite_shader == null:
+			_sprite_shader = Shader.new()
+			_sprite_shader.code = SPRITE_SHADER
+	var px = _texture_rect.size / Vector2(AGIInterpreter.SCREEN_W, AGIInterpreter.SCREEN_H)
+	var top = interpreter.game_row * 8
+	for i in range(sprites.size()):
+		var s = sprites[i]
+		if i >= _sprite_nodes.size():
+			var node = TextureRect.new()
+			node.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			node.stretch_mode = TextureRect.STRETCH_SCALE
+			node.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var mat = ShaderMaterial.new()
+			mat.shader = _sprite_shader
+			node.material = mat
+			_sprite_layer.add_child(node)
+			_sprite_nodes.append(node)
+		var node: TextureRect = _sprite_nodes[i]
+		var id = s.img.get_instance_id()
+		if not _sprite_textures.has(id):
+			_sprite_textures[id] = ImageTexture.create_from_image(s.img)
+		node.texture = _sprite_textures[id]
+		node.position = Vector2(s.x * 2, top + s.y) * px
+		node.size = Vector2(s.w * 2, s.h) * px
+		var mat: ShaderMaterial = node.material
+		mat.set_shader_parameter("mask_tex", _mask_texture)
+		mat.set_shader_parameter("obj_id", float(s.id))
+		mat.set_shader_parameter("game_rect", Vector4(s.x, s.y, s.w, s.h))
+		node.show()
+	for i in range(sprites.size(), _sprite_nodes.size()):
+		_sprite_nodes[i].hide()

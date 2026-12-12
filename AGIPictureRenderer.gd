@@ -8,6 +8,11 @@ var auto_scaling: bool = false
 var smooth_curves: bool = true
 
 var use_enhanced_palette: bool = false # New variable for enhanced colors
+## Replacement image for the picture (hr_views, set by Main) or null. It is
+## drawn over the 160x168 picture area; priority stays from the picture data.
+var replacement_image: Image = null
+## Image pixels per AGI pixel as shown: scaler, or more for a replacement image
+var display_scaler := 1
 
 # AGI original palette
 const AGI_PALETTE = [
@@ -119,6 +124,18 @@ func render_image(render_id: int):
 			priority_image.resize(WIDTH * target_scaler, HEIGHT * target_scaler, Image.INTERPOLATE_NEAREST)
 			scaler = target_scaler
 	
+	display_scaler = scaler
+	if replacement_image != null:
+		display_scaler = clampi(ceili(replacement_image.get_width() / float(WIDTH)), scaler, 8)
+		if display_scaler != scaler:
+			image = image.duplicate()
+			image.resize(WIDTH * display_scaler, HEIGHT * display_scaler, Image.INTERPOLATE_NEAREST)
+		var rep = replacement_image.duplicate()
+		rep.resize(WIDTH * display_scaler, AGI_HEIGHT * display_scaler, Image.INTERPOLATE_LANCZOS)
+		if image.get_format() != rep.get_format():
+			rep.convert(image.get_format())
+		image.blit_rect(rep, Rect2i(Vector2i.ZERO, rep.get_size()), Vector2i.ZERO)
+
 	# The image is complete. Create texture from it.
 	texture = ImageTexture.create_from_image(image)
 
@@ -133,7 +150,7 @@ func render_image(render_id: int):
 	var scale_y = window_size.y / base_size.y
 
 	# Fill the window by scaling independently on X and Y axes.
-	scale = Vector2(scale_x / scaler, scale_y / scaler)
+	scale = Vector2(scale_x / display_scaler, scale_y / display_scaler)
 	
 	position = Vector2.ZERO
 	centered = false # Position is relative to top-left.

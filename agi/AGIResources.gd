@@ -38,6 +38,9 @@ var _files := {}
 func open(dir: String) -> bool:
 	game_dir = dir
 	_volumes = {}
+	_hr_paths = null
+	_hr_images = {}
+	_hr_views = {}
 	_logic_cache = {}
 	_view_cache = {}
 	_files = {}
@@ -480,3 +483,136 @@ static func _bytes_to_string(bytes: PackedByteArray) -> String:
 ## whose directory file is the Amiga "dirs")
 func is_amiga() -> bool:
 	return not _files.is_empty() or v3_dir_file.to_upper() == "DIRS"
+
+# --- Replacement images -----------------------------------------------------------
+## Folder (in the game directory) with replacement images:
+## - picture_<nr>.<ext>: covers the 160x168 picture area; it should keep the
+##   picture's aspect ratio (any resolution). The game still uses the original
+##   picture's priority and control data, so the image must line up with it.
+## - view_<nr>.<ext>: a sprite sheet laid out like AGIViewBrowser.sprite_sheet():
+##   one row per loop, one column per cel, every cell the size of the view's
+##   largest cel with the cel at its bottom-left corner, at any resolution (the
+##   sheet is scaled to the original layout). Each cel's replacement is the part
+##   of its cell that the original cel covers.
+const HR_FOLDER = "hr_views"
+const HR_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "tga"]
+
+var _hr_paths = null # {"picture": {nr: path}, "view": {nr: path}}, scanned on first use
+var _hr_images := {} # picture nr -> Image
+var _hr_views := {} # view nr -> {loop: {cel: {img, cover}}} or {} if unusable
+
+func _scan_hr_images() -> void:
+	_hr_paths = {"picture": {}, "view": {}}
+	var dir = game_dir.path_join(HR_FOLDER)
+	var da = DirAccess.open(dir)
+	if da == null:
+		return
+	var re = RegEx.create_from_string("(?i)^(picture|view)_(\\d+)\\.(\\w+)$")
+	for f in da.get_files():
+		var m = re.search(f)
+		if m and m.get_string(3).to_lower() in HR_EXTENSIONS:
+			_hr_paths[m.get_string(1).to_lower()][int(m.get_string(2))] = dir.path_join(f)
+	if not _hr_paths.picture.is_empty() or not _hr_paths.view.is_empty():
+		print("[AGI] Replacement images in %s: %d pictures, %d views" % [dir, _hr_paths.picture.size(), _hr_paths.view.size()])
+
+func _hr_path(kind: String, nr: int) -> String:
+	if _hr_paths == null:
+		_scan_hr_images()
+	return _hr_paths[kind].get(nr, "")
+
+## True if hr_views has a replacement image for picture nr
+func has_picture_image(nr: int) -> bool:
+	return _hr_path("picture", nr) != ""
+
+## The replacement image for picture nr, or null
+func get_picture_image(nr: int) -> Image:
+	if not has_picture_image(nr):
+		return null
+	if not _hr_images.has(nr):
+		var path = _hr_path("picture", nr)
+		var img = Image.load_from_file(path)
+		if img == null or img.is_empty():
+			printerr("[AGI] Can't load ", path)
+			_hr_paths.picture.erase(nr)
+			return null
+		var aspect = float(img.get_width()) / img.get_height()
+		if absf(aspect - 160.0 / 168.0) > 0.02 and absf(aspect - 320.0 / 168.0) > 0.02:
+			push_warning("[AGI] %s is %dx%d; it is stretched over the 160x168 picture area" % [path.get_file(), img.get_width(), img.get_height()])
+		img.convert(Image.FORMAT_RGBA8)
+		_hr_images[nr] = img
+	return _hr_images[nr]
+
+## True if hr_views has a replacement sprite sheet for view nr
+func has_view_image(nr: int) -> bool:
+	return _hr_path("view", nr) != ""
+
+## The replacement for one cel of view nr, or {} if there is none:
+## {img: Image (the cel's area of the sheet, RGBA), cover: PackedByteArray
+## (w*h, 1 where the image has visible pixels within that original pixel)}
+func get_view_cel_image(nr: int, loop_nr: int, cel_nr: int) -> Dictionary:
+	if not has_view_image(nr):
+		return {}
+	if not _hr_views.has(nr):
+		_hr_views[nr] = _cut_view_sheet(nr)
+	var loops: Dictionary = _hr_views[nr]
+	if not loops.has(loop_nr):
+		return {}
+	return loops[loop_nr].get(cel_nr, {})
+
+func _cut_view_sheet(nr: int) -> Dictionary:
+	var path = _hr_path("view", nr)
+	var view = get_view(nr)
+	var sheet = Image.load_from_file(path)
+	if view.is_empty() or sheet == null or sheet.is_empty():
+		printerr("[AGI] Can't load ", path)
+		return {}
+	sheet.convert(Image.FORMAT_RGBA8)
+	# The original sheet layout
+	var cell = Vector2i(1, 1)
+	var cols = 1
+	for loop in view.loops:
+		cols = maxi(cols, loop.size())
+		for cel in loop:
+			cell.x = maxi(cell.x, cel.w)
+			cell.y = maxi(cell.y, cel.h)
+	var rows = maxi(1, view.loops.size())
+	var k = Vector2(sheet.get_width() / float(cell.x * cols), sheet.get_height() / float(cell.y * rows))
+	if absf(k.x - k.y) > 0.05 * k.y and absf(k.x - 2.0 * k.y) > 0.05 * k.y:
+		push_warning("[AGI] %s is %dx%d; the original sheet is %dx%d, so it is stretched" % [path.get_file(), sheet.get_width(), sheet.get_height(), cell.x * cols, cell.y * rows])
+	var out := {}
+	for li in range(view.loops.size()):
+		var cels: Array = view.loops[li]
+		var loop_out := {}
+		for ci in range(cels.size()):
+			var cel = cels[ci]
+			if cel.w <= 0 or cel.h <= 0:
+				continue
+			var x0 = int(round(ci * cell.x * k.x))
+			var y0 = int(round((li * cell.y + cell.y - cel.h) * k.y))
+			var x1 = int(round((ci * cell.x + cel.w) * k.x))
+			var y1 = int(round((li * cell.y + cell.y) * k.y))
+			var rect = Rect2i(x0, y0, maxi(1, x1 - x0), maxi(1, y1 - y0)).intersection(Rect2i(Vector2i.ZERO, sheet.get_size()))
+			if rect.size.x <= 0 or rect.size.y <= 0:
+				continue
+			var img = sheet.get_region(rect)
+			# Which original pixels the replacement covers
+			var cover := PackedByteArray()
+			cover.resize(cel.w * cel.h)
+			for py in range(cel.h):
+				var hy0 = int(py * img.get_height() / float(cel.h))
+				var hy1 = maxi(hy0 + 1, int((py + 1) * img.get_height() / float(cel.h)))
+				for px in range(cel.w):
+					var hx0 = int(px * img.get_width() / float(cel.w))
+					var hx1 = maxi(hx0 + 1, int((px + 1) * img.get_width() / float(cel.w)))
+					var hit = 0
+					for hy in range(hy0, mini(hy1, img.get_height())):
+						for hx in range(hx0, mini(hx1, img.get_width())):
+							if img.get_pixel(hx, hy).a > 0.5:
+								hit = 1
+								break
+						if hit:
+							break
+					cover[py * cel.w + px] = hit
+			loop_out[ci] = {"img": img, "cover": cover}
+		out[li] = loop_out
+	return out

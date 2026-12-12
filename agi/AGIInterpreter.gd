@@ -197,6 +197,24 @@ var pic_raw := PackedByteArray() # pic_vis as decoded, before add.to.pic
 var shown_hi := PackedByteArray()
 var shown_raw := PackedByteArray()
 var hires_version := 0 # bumped when shown_hi changes
+# Replacement pictures (hr_views/picture_<nr>.*, see AGIResources): when on and
+# the shown picture has one, shown_pic_image is its number and render_screen()
+# marks the bare-picture pixels with HIRES_MARK as for the hi-res picture. Only
+# a picture drawn with draw.pic alone qualifies (overlay.pic makes it -1).
+var replace_pictures := false
+var shown_pic_image := -1
+# Replacement views (hr_views/view_<nr>.*, see AGIResources): sprites whose cel
+# has a replacement are not drawn into comp_vis. comp_mask (160x168) holds
+# object nr + 1 where such a sprite is visible (same priority and control line
+# tests as the original cel) and comp_sprites lists them as {id, img, x, y, w, h}
+# (y = top row). render_screen() copies the shown ones to sprite_mask, cleared
+# under text and windows, for the front end to draw the images through.
+var replace_views := false
+var comp_mask := PackedByteArray()
+var comp_sprites: Array = []
+var shown_mask := PackedByteArray()
+var shown_sprites: Array = []
+var sprite_mask := PackedByteArray()
 # High-resolution text: render_screen() draws only the cell backgrounds of
 # printable ASCII characters and lists the characters in text_glyphs
 # (fb index of the cell's top-left pixel -> Vector2i(char, fg color)), for the
@@ -316,6 +334,7 @@ func _init_game(restart: bool) -> void:
 	pic_hi = PackedByteArray()
 	shown_hi = PackedByteArray()
 	shown_raw = PackedByteArray()
+	shown_pic_image = -1
 	hires_version += 1
 	_pic_log = []
 
@@ -1574,7 +1593,7 @@ func _draw_pic(nr: int, clear: bool) -> void:
 		_decoder.decode(data, pic_vis, pic_pri, clear)
 	pic_vis = _decoder.vis_buf
 	pic_pri = _decoder.pri_buf
-	if hires_scale > 1:
+	if hires_scale > 1 or replace_pictures:
 		pic_raw = pic_vis.duplicate()
 	picture_shown = false
 
@@ -1582,15 +1601,26 @@ func _show_pic() -> void:
 	_set_flag(FL_OUTPUT_MODE, false)
 	_close_window()
 	picture_shown = true
-	if hires_scale > 1 and not pic_hi.is_empty():
-		shown_hi = pic_hi.duplicate()
+	if (hires_scale > 1 and not pic_hi.is_empty()) or replace_pictures:
+		if hires_scale > 1:
+			shown_hi = pic_hi.duplicate()
 		shown_raw = pic_raw.duplicate()
+		shown_pic_image = _replacement_picture()
 		hires_version += 1
 	# The picture is rendered over the whole game area, erasing text there
 	for row in range(game_row, mini(TEXT_ROWS, game_row + 21)):
 		for col in range(TEXT_COLS):
 			t_char[row * TEXT_COLS + col] = -1
 	_compose()
+
+## The picture number whose replacement image can be shown now, or -1
+func _replacement_picture() -> int:
+	if not replace_pictures or _pic_log.is_empty() or _pic_log[0][0] != "draw":
+		return -1
+	for e in _pic_log:
+		if e[0] == "overlay":
+			return -1
+	return _pic_log[0][1] if res.has_picture_image(_pic_log[0][1]) else -1
 
 func _add_to_pic(view_nr: int, loop_nr: int, cel_nr: int, x: int, y: int, pri: int, border: int) -> void:
 	_pic_log.append(["add", [view_nr, loop_nr, cel_nr, x, y, pri, border]])
@@ -1643,7 +1673,9 @@ func _put_pri(x: int, y: int, v: int) -> void:
 
 ## Draw an object's cel into the given buffers, honouring priority and control
 ## lines (SpritesMgr::drawCel).
-func _draw_cel(o: ScreenObj, vis: PackedByteArray, pri: PackedByteArray) -> void:
+## Draw a sprite's cel into vis/pri. With mask (replacement views), a cel that
+## has a replacement image is entered in mask and comp_sprites instead of vis.
+func _draw_cel(o: ScreenObj, vis: PackedByteArray, pri: PackedByteArray, mask := PackedByteArray()) -> void:
 	if o.cel.is_empty():
 		return
 	var w: int = o.cel.w
@@ -1653,13 +1685,19 @@ func _draw_cel(o: ScreenObj, vis: PackedByteArray, pri: PackedByteArray) -> void
 	var view_pri = o.priority
 	var top = o.y - h + 1
 	var hidden = true
+	var rep: Dictionary = res.get_view_cel_image(o.view_nr, o.loop_nr, o.cel_nr) if not mask.is_empty() else {}
+	var cover: PackedByteArray = rep.cover if not rep.is_empty() else PackedByteArray()
+	var id = (o.nr % 255) + 1
+	var shown = false
 	for row in range(h):
 		var sy = top + row
 		if sy < 0 or sy >= SCRIPT_HEIGHT:
 			continue
 		for col in range(w):
 			var color = pix[row * w + col]
-			if color == key:
+			var opaque = color != key
+			var covered = not cover.is_empty() and cover[row * w + col] == 1
+			if not opaque and not covered:
 				continue
 			var sx = o.x + col
 			if sx < 0 or sx >= SCRIPT_WIDTH:
@@ -1667,13 +1705,25 @@ func _draw_cel(o: ScreenObj, vis: PackedByteArray, pri: PackedByteArray) -> void
 			var idx = sy * SCRIPT_WIDTH + sx
 			var sp = pri[idx]
 			if sp <= 2:
-				if _control_pixel_ok(pri, sx, sy, view_pri):
-					vis[idx] = color
-					hidden = false
-			elif sp <= view_pri:
-				vis[idx] = color
-				pri[idx] = view_pri
+				if not _control_pixel_ok(pri, sx, sy, view_pri):
+					continue
+			elif sp > view_pri:
+				continue
+			# Visible here: the original pixel sets priority and the ego flag
+			# as always, whether or not it is replaced
+			if opaque:
 				hidden = false
+				if sp > 2:
+					pri[idx] = view_pri
+			if not cover.is_empty():
+				mask[idx] = id if covered else 0
+				shown = shown or covered
+			elif opaque:
+				vis[idx] = color
+				if not mask.is_empty():
+					mask[idx] = 0
+	if shown:
+		comp_sprites.append({"id": id, "img": rep.img, "x": o.x, "y": top, "w": w, "h": h})
 	if o.nr == 0:
 		_set_flag(FL_EGO_INVISIBLE, hidden)
 
@@ -1706,12 +1756,20 @@ func _sprite_list(want_update: bool) -> Array:
 func _compose() -> void:
 	comp_vis = pic_vis.duplicate()
 	comp_pri = pic_pri.duplicate()
+	comp_sprites = []
+	if replace_views:
+		comp_mask.resize(SCRIPT_WIDTH * SCRIPT_HEIGHT)
+		comp_mask.fill(0)
+	var mask = comp_mask if replace_views else PackedByteArray()
 	for e in _sprite_list(false):
-		_draw_cel(e[2], comp_vis, comp_pri)
+		_draw_cel(e[2], comp_vis, comp_pri, mask)
 	for e in _sprite_list(true):
-		_draw_cel(e[2], comp_vis, comp_pri)
+		_draw_cel(e[2], comp_vis, comp_pri, mask)
 	if picture_shown:
 		shown_vis = comp_vis
+		if replace_views:
+			shown_mask = comp_mask.duplicate()
+			shown_sprites = comp_sprites
 
 # --- Text ---------------------------------------------------------------------------
 
@@ -2681,7 +2739,7 @@ func render_screen() -> PackedByteArray:
 		if show_obj.size() > 0:
 			src = src.duplicate()
 			_blit_cel(src, show_obj.cel, show_obj.x, show_obj.y)
-		var raw: PackedByteArray = shown_raw if (not show_priority_screen and not shown_hi.is_empty()) else PackedByteArray()
+		var raw: PackedByteArray = shown_raw if (not show_priority_screen and (not shown_hi.is_empty() or shown_pic_image >= 0)) else PackedByteArray()
 		var y0 = game_row * 8
 		for y in range(SCRIPT_HEIGHT):
 			var sy = y0 + y
@@ -2695,6 +2753,7 @@ func render_screen() -> PackedByteArray:
 					c = HIRES_MARK
 				fb[drow + x * 2] = c
 				fb[drow + x * 2 + 1] = c
+	_update_sprite_mask()
 	# Text cells
 	for row in range(TEXT_ROWS):
 		for col in range(TEXT_COLS):
@@ -2715,6 +2774,34 @@ func render_screen() -> PackedByteArray:
 			for k in range(s.length()):
 				_draw_glyph(fb, e[0] * 8, (e[1] + k) * 8, s.unicode_at(k), e[3], e[4])
 	return fb
+
+## sprite_mask for the front end: shown_mask, minus whatever text, the message
+## window and menus cover (they are drawn over the sprites)
+func _update_sprite_mask() -> void:
+	if not replace_views or not gfx_mode or show_priority_screen or shown_sprites.is_empty():
+		sprite_mask = PackedByteArray()
+		return
+	sprite_mask = shown_mask.duplicate()
+	var y0 = game_row * 8
+	for row in range(TEXT_ROWS):
+		for col in range(TEXT_COLS):
+			if t_char[row * TEXT_COLS + col] >= 0:
+				_clear_mask_rect(col * 8, row * 8, 8, 8, y0)
+	if not window.is_empty():
+		_clear_mask_rect(window.x, window.y, window.w, window.h, y0)
+	if not menu_box.is_empty():
+		_clear_mask_rect(menu_box.x, menu_box.y, menu_box.w, menu_box.h, y0)
+	for e in menu_overlay:
+		_clear_mask_rect(e[1] * 8, e[0] * 8, String(e[2]).length() * 8, 8, y0)
+
+## Clear sprite_mask under a rectangle given in 320x200 screen pixels
+func _clear_mask_rect(px: int, py: int, w: int, h: int, y0: int) -> void:
+	var x_from = maxi(0, px / 2)
+	var x_to = mini(SCRIPT_WIDTH, (px + w + 1) / 2)
+	for y in range(maxi(0, py - y0), mini(SCRIPT_HEIGHT, py + h - y0)):
+		var r = y * SCRIPT_WIDTH
+		for x in range(x_from, x_to):
+			sprite_mask[r + x] = 0
 
 func _blit_cel(buf: PackedByteArray, cel: Dictionary, x: int, y: int) -> void:
 	var top = y - cel.h + 1

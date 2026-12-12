@@ -11,6 +11,14 @@ var ui_layer: CanvasLayer
 var game_layer: CanvasLayer # holds the running AGIGame, if any
 var sound_mode := AGISound.Mode.TANDY # sound for the game: PC speaker or Tandy
 var hires_text := false # game text drawn with a scalable font
+var replace_images := false # pictures and views from hr_views/picture_<nr>.*, view_<nr>.* when present
+var picture_label: Label # shows which picture the browser is on
+var browse_views := false # browse VIEW resources (animated loops) instead of pictures
+var view_ids: Array = [] # view numbers present in the game
+var view_index := 0
+var view_browser: AGIViewBrowser
+var mode_opt: OptionButton
+const SCREENSHOT_DIR = "user://screenshots"
 const AGIView = preload("res://AGIView.gd")
 
 func _ready():
@@ -23,6 +31,11 @@ func setup_ui():
 	var canvas = CanvasLayer.new()
 	add_child(canvas)
 	ui_layer = canvas
+
+	# View browser, under the buttons (hidden while browsing pictures)
+	view_browser = AGIViewBrowser.new()
+	view_browser.hide()
+	canvas.add_child(view_browser)
 
 	var btn = Button.new()
 	btn.text = "Select Game Folder"
@@ -70,6 +83,8 @@ func setup_ui():
 			
 			if not $Renderer.drawing_commands.is_empty():
 				$Renderer.set_data($Renderer.drawing_commands)
+		if browse_views:
+			show_view_by_index(view_index)
 	)
 	canvas.add_child(color_opt)
 	
@@ -85,6 +100,7 @@ func setup_ui():
 		current_game_dir = path
 		image_list.clear()
 		image_index = 0
+		view_index = 0
 		try_load_images()
 	)
 	canvas.add_child(file_dialog)
@@ -112,6 +128,38 @@ func setup_ui():
 	text_check.toggled.connect(func(on): hires_text = on)
 	canvas.add_child(text_check)
 
+	var rep_check = CheckBox.new()
+	rep_check.text = "Replacement images"
+	rep_check.tooltip_text = "Use hr_views/picture_<nr>.* and view_<nr>.* images from the game folder in place of pictures and views"
+	rep_check.position = Vector2(870, 10)
+	rep_check.button_pressed = replace_images
+	rep_check.toggled.connect(func(on):
+		replace_images = on
+		if browse_views:
+			show_view_by_index(view_index)
+		elif not image_list.is_empty():
+			show_image_by_index(image_index)
+	)
+	canvas.add_child(rep_check)
+
+	mode_opt = OptionButton.new()
+	mode_opt.position = Vector2(1090, 10)
+	mode_opt.add_item("Pictures")
+	mode_opt.add_item("Views")
+	mode_opt.tooltip_text = "Browse pictures or view sprites (V). F12 saves a screenshot."
+	mode_opt.item_selected.connect(func(idx): set_browse_views(idx == 1))
+	canvas.add_child(mode_opt)
+
+	# Name of the picture being shown, under the buttons
+	picture_label = Label.new()
+	picture_label.position = Vector2(10, 48)
+	var bg = StyleBoxFlat.new()
+	bg.bg_color = Color(0, 0, 0, 0.6)
+	bg.set_content_margin_all(4)
+	picture_label.add_theme_stylebox_override("normal", bg)
+	picture_label.hide()
+	canvas.add_child(picture_label)
+
 ## Run the game in current_game_dir with the selected palette. The viewer is
 ## hidden until the game quits.
 func start_game():
@@ -124,6 +172,8 @@ func start_game():
 	game.game_dir = current_game_dir
 	game.sound_mode = sound_mode
 	game.hires_text = hires_text
+	game.replace_pictures = replace_images
+	game.replace_views = replace_images
 	if has_node("Renderer"):
 		game.use_enhanced_palette = $Renderer.use_enhanced_palette
 		# The renderer's current resolution (also when auto scaling picked it)
@@ -159,7 +209,7 @@ func _on_game_exited():
 		game_layer = null
 	ui_layer.show()
 	if has_node("Renderer"):
-		$Renderer.show()
+		$Renderer.visible = not browse_views
 		$Renderer.set_process_input(true)
 
 func _process(_delta):
@@ -177,11 +227,16 @@ func try_load_images():
 	resources = AGIResources.new()
 	if not AGIResources.is_game_dir(current_game_dir) or not resources.open(current_game_dir):
 		printerr("No AGI game found in: %s" % current_game_dir)
+		picture_label.hide()
 		resources = null
 		return
 	for i in resources.pic_dir.size():
 		if resources.has_picture(i):
 			image_list.append({"id": i})
+	view_ids = []
+	for i in resources.view_dir.size():
+		if resources.has_view(i):
+			view_ids.append(i)
 	object_list.clear()
 	for i in resources.object_rooms.size():
 		object_list.append({"id": i, "room": resources.object_rooms[i]})
@@ -197,6 +252,8 @@ func try_load_images():
 		show_image_by_index(0)
 	else:
 		printerr("No images found!")
+	if browse_views:
+		show_view_by_index(0)
 
 func show_image_by_index(idx: int):
 	if idx < 0 or idx >= image_list.size():
@@ -206,9 +263,16 @@ func show_image_by_index(idx: int):
 	var img_info = image_list[idx]
 	var img_data = resources.get_picture(img_info.id)
 	print("Picture %d: %d bytes" % [img_info.id, img_data.size()])
+	picture_label.text = "%s  —  Picture %d  (%d / %d)" % [current_game_dir.trim_suffix("/").get_file(),
+		img_info.id, idx + 1, image_list.size()]
+	picture_label.show()
 	if img_data.is_empty():
 		return
+	var rep = resources.get_picture_image(img_info.id) if replace_images else null
+	if rep:
+		picture_label.text += "  —  replacement image"
 	if has_node("Renderer"):
+		$Renderer.replacement_image = rep
 		$Renderer.set_data(img_data)
 		show_room_objects(img_info.id) # Show objects for this room
 	else:
@@ -223,19 +287,9 @@ func show_room_objects(room_idx: int):
 		
 	var scaler = 1
 	if has_node("Renderer"):
-		scaler = $Renderer.scaler
+		scaler = $Renderer.display_scaler
 		
-	# 1. Always try to show Ego (View 0) as a test character
-	# We place him at a default position (e.g., center-ish)
-	var ego_view = load_view_resource(0)
-	if ego_view:
-		var view_node = AGIView.new()
-		objects_container.add_child(view_node)
-		view_node.set_data(ego_view, 0, 0) # Loop 0, Cell 0
-		view_node.scale = Vector2(scaler, scaler)
-		view_node.position = Vector2(80 * scaler, 140 * scaler) # Approx center-bottom
-		
-	# 2. Show inventory items/objects that start in this room
+	# Show inventory items/objects that start in this room
 	# Note: Without Logic scripts, we don't know X/Y. We will tile them at the top.
 	var x_pos = 10
 	var y_pos = 30
@@ -261,13 +315,91 @@ func load_view_resource(view_id: int) -> PackedByteArray:
 		return PackedByteArray()
 	return resources.get_view_data(view_id)
 
+## Switch the browser between pictures and view sprites
+func set_browse_views(on: bool):
+	browse_views = on
+	if mode_opt:
+		mode_opt.selected = 1 if on else 0
+	view_browser.visible = on
+	if has_node("Renderer"):
+		$Renderer.visible = not on
+	if on:
+		show_view_by_index(view_index)
+	elif not image_list.is_empty():
+		show_image_by_index(image_index)
+
+func show_view_by_index(idx: int):
+	if resources == null or view_ids.is_empty():
+		picture_label.text = "No views"
+		return
+	view_index = posmod(idx, view_ids.size())
+	var nr = view_ids[view_index]
+	var enhanced = has_node("Renderer") and $Renderer.use_enhanced_palette
+	view_browser.show_view(resources, nr, enhanced, replace_images)
+	picture_label.text = "%s  —  View %d  (%d / %d)  —  %d loops" % [current_game_dir.trim_suffix("/").get_file(),
+		nr, view_index + 1, view_ids.size(), view_browser.loop_count]
+	if view_browser.replaced:
+		picture_label.text += "  —  replacement image"
+	if view_browser.description != "":
+		picture_label.text += "\n" + view_browser.description
+	picture_label.show()
+
+## Save what is on screen (browser, game or disk viewer) as a PNG under
+## user://screenshots, named after the game and what is shown. While browsing
+## views it saves the view's sprite sheet (AGIViewBrowser.sprite_sheet()) instead.
+func save_screenshot():
+	var img = get_viewport().get_texture().get_image()
+	DirAccess.make_dir_recursive_absolute(SCREENSHOT_DIR)
+	var what = "screen"
+	if game_layer:
+		what = "game"
+	elif browse_views and not view_ids.is_empty():
+		# A sprite sheet of all the cels instead of the screen
+		var sheet = view_browser.sprite_sheet()
+		if sheet:
+			img = sheet
+			what = "view_%d_sheet" % view_ids[view_index]
+	elif not image_list.is_empty():
+		what = "picture_%d" % image_list[image_index].id
+	var stamp = Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
+	var name = "%s_%s_%s.png" % [current_game_dir.trim_suffix("/").get_file().validate_filename(), what, stamp]
+	var path = SCREENSHOT_DIR.path_join(name)
+	var err = img.save_png(path)
+	if err != OK:
+		printerr("Screenshot failed (%d): %s" % [err, path])
+		return
+	print("Screenshot saved: ", ProjectSettings.globalize_path(path))
+	if not game_layer:
+		var keep = picture_label.text
+		picture_label.text = "Screenshot saved: " + ProjectSettings.globalize_path(path)
+		picture_label.show()
+		get_tree().create_timer(2.5).timeout.connect(func():
+			if picture_label.text.begins_with("Screenshot saved"):
+				picture_label.text = keep)
+
 func _input(event: InputEvent):
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F12:
+		get_viewport().set_input_as_handled()
+		# After this frame is drawn, so the label isn't in the picture
+		await RenderingServer.frame_post_draw
+		save_screenshot()
+		return
 	if game_layer:
 		return # the game handles its own keys
+	if file_dialog.visible:
+		return
 	if event is InputEventKey and event.pressed:
-		if event.keycode == KEY_RIGHT:
+		if event.keycode == KEY_V and not event.echo:
+			set_browse_views(not browse_views)
+			get_tree().root.set_input_as_handled()
+		elif browse_views and event.keycode in [KEY_RIGHT, KEY_LEFT]:
+			show_view_by_index(view_index + (1 if event.keycode == KEY_RIGHT else -1))
+			get_tree().root.set_input_as_handled()
+		elif image_list.is_empty():
+			return
+		elif event.keycode == KEY_RIGHT:
 			show_image_by_index((image_index + 1) % image_list.size())
 			get_tree().root.set_input_as_handled()
 		elif event.keycode == KEY_LEFT:
-			show_image_by_index((image_index - 1) % image_list.size())
+			show_image_by_index(posmod(image_index - 1, image_list.size()))
 			get_tree().root.set_input_as_handled()
