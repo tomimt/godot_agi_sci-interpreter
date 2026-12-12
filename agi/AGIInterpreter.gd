@@ -307,7 +307,10 @@ func _init_game(restart: bool) -> void:
 	strings = PackedStringArray()
 	strings.resize(25)
 	object_locations = res.object_rooms.duplicate()
-	controller_keys = []
+	# Games skip their setup (set.key, set.menu) when restart.game sets the restart
+	# flag, so key mappings and the menu survive a restart, as in ScummVM
+	if not restart:
+		controller_keys = []
 	controller_occurred.resize(256)
 	controller_occurred.fill(0)
 	objs.clear()
@@ -316,8 +319,14 @@ func _init_game(restart: bool) -> void:
 		o.nr = i
 		objs.append(o)
 	_scan_start = {}
-	menus = []
-	menu_submitted = false
+	if restart:
+		# restart.game enables every menu item again (ScummVM itemEnableAll)
+		for m in menus:
+			for item in m.items:
+				item.enabled = true
+	else:
+		menus = []
+		menu_submitted = false
 
 	pic_vis.resize(SCRIPT_WIDTH * SCRIPT_HEIGHT)
 	pic_vis.fill(0)
