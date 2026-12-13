@@ -9,9 +9,9 @@ A Godot 4 (GDScript) viewer/emulator for Sierra **AGI** (Adventure Game Interpre
 - reads `PICDIR` / `VIEWDIR` / `OBJECT` and pulls resources out of `VOL.n` files
 - renders AGI **PICTURE** resources (vector drawing commands) to an `Image`, with optional high-res "smooth" upscaling
 - decodes AGI **VIEW** cels (RLE) and draws them as sprites over the picture
-- lets you browse pictures with ←/→ and switch scaler (1x/2x/4x) and palette (original EGA / "enhanced")
+- lets you browse pictures with ←/→ and switch scaler (1x/2x/4x) and palette (original EGA / "enhanced"); the "Show" dropdown or P switches a picture to its priority mask (priority bands plus control lines 0–3, `AGIPictureRenderer.set_show_priority()`), and the toolbar's Quit button closes the program
 - switches (dropdown or V) to browsing VIEW resources: every loop of a view side by side, each animating through its cels in place
-- F12 saves a screenshot of whatever is shown (browser, game or disk viewer) to `user://screenshots/`; in view mode it saves the view's sprite sheet instead
+- F12 saves a screenshot of whatever is shown (browser, game or disk viewer) to `user://screenshots/`; in picture mode it hides the UI for a frame and crops to the 160×168 picture area, and in view mode it saves the view's sprite sheet instead
 - if "Select Game Folder" points at Apple II disk images (`.dsk`/`.do`/`.nib`) or Atari 8-bit images (`.atr`), opens a picture viewer for Sierra's **Hi-Res Adventure #6: The Dark Crystal** (Apple or Atari) or **Hi-Res Adventure #4: Ulysses and the Golden Fleece** (Apple) instead (`adl/`). It shows the title screens and all room pictures, with each room's description (Ulysses also has shared and item pictures).
 - **Start Game** runs the game itself through a LOGIC interpreter (`agi/`): rooms, ego movement, animated objects, the text parser, menus, inventory and message windows
 

@@ -38,7 +38,7 @@ Any other proportion is stretched to fit and gives a warning in Godot's Output p
 
 **Limit.** Some rooms are built from two pictures, one drawn over the other (`overlay.pic`). Such rooms show the original graphics, because one image can't stand for both.
 
-**Getting a template.** There is no clean picture export yet. F12 in picture mode saves the whole window, including the toolbar. A good alternative is to take the original picture from the browser at "4x Scaler" and crop it.
+**Getting a template.** In picture mode, F12 saves only the picture area, without the toolbar or labels, at the size it has in the window. For a sharper template, first pick "4x Scaler" and make the window large. The room objects the browser shows are also in the image, so pick a picture without them or paint over them.
 
 ## Views (sprites)
 

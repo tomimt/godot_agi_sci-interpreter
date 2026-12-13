@@ -13,6 +13,8 @@ var use_enhanced_palette: bool = false # New variable for enhanced colors
 var replacement_image: Image = null
 ## Image pixels per AGI pixel as shown: scaler, or more for a replacement image
 var display_scaler := 1
+## Show the priority screen (with control lines) instead of the picture
+var show_priority := false
 
 # AGI original palette
 const AGI_PALETTE = [
@@ -136,8 +138,8 @@ func render_image(render_id: int):
 			rep.convert(image.get_format())
 		image.blit_rect(rep, Rect2i(Vector2i.ZERO, rep.get_size()), Vector2i.ZERO)
 
-	# The image is complete. Create texture from it.
-	texture = ImageTexture.create_from_image(image)
+	# The image is complete. Create texture from it (or from the priority screen).
+	texture = ImageTexture.create_from_image(_shown_image())
 
 	# Set texture filtering to nearest to keep pixels sharp when scaled up.
 	self.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -157,6 +159,23 @@ func render_image(render_id: int):
 	
 	var elapsed = Time.get_ticks_msec() - start_time
 	print("[render] Done in %dms" % elapsed)
+
+## The image to show: the picture, or with show_priority the priority screen
+## (priority bands 4-15 and control lines 0-3) at the same size
+func _shown_image() -> Image:
+	if not show_priority or priority_image == null:
+		return image
+	var pri = priority_image
+	if pri.get_size() != image.get_size():
+		pri = pri.duplicate()
+		pri.resize(image.get_width(), image.get_height(), Image.INTERPOLATE_NEAREST)
+	return pri
+
+## Switch between the picture and its priority screen without decoding again
+func set_show_priority(on: bool) -> void:
+	show_priority = on
+	if image != null:
+		texture = ImageTexture.create_from_image(_shown_image())
 
 func get_agi_color(index: int) -> Color:
 	var palette_to_use = AGI_PALETTE

@@ -18,6 +18,7 @@ var view_ids: Array = [] # view numbers present in the game
 var view_index := 0
 var view_browser: AGIViewBrowser
 var mode_opt: OptionButton
+var mask_opt: OptionButton
 const SCREENSHOT_DIR = "user://screenshots"
 const AGIView = preload("res://AGIView.gd")
 
@@ -37,57 +38,100 @@ func setup_ui():
 	view_browser.hide()
 	canvas.add_child(view_browser)
 
+	# Toolbar and the picture label under it. The toolbar wraps on narrow windows.
+	var top = VBoxContainer.new()
+	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	top.offset_left = 10
+	top.offset_top = 10
+	top.offset_right = -10
+	top.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top.add_theme_constant_override("separation", 6)
+	canvas.add_child(top)
+	var bar = HFlowContainer.new()
+	bar.add_theme_constant_override("h_separation", 6)
+	bar.add_theme_constant_override("v_separation", 4)
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top.add_child(bar)
+
 	var btn = Button.new()
 	btn.text = "Select Game Folder"
-	btn.position = Vector2(10, 10)
+	btn.tooltip_text = "Open an AGI game folder (or Amiga .adf images, or Apple II / Atari disk images of a Hi-Res Adventure)"
 	btn.pressed.connect(func(): file_dialog.popup_centered())
-	canvas.add_child(btn)
-	
+	bar.add_child(btn)
+
+	mode_opt = OptionButton.new()
+	mode_opt.add_item("Pictures")
+	mode_opt.add_item("Views")
+	mode_opt.tooltip_text = "Browse room pictures or view sprites (V). F12 saves a screenshot."
+	mode_opt.item_selected.connect(func(idx): set_browse_views(idx == 1))
+	_add_labeled(bar, "Browse:", mode_opt)
+
+	mask_opt = OptionButton.new()
+	mask_opt.add_item("Picture")
+	mask_opt.add_item("Priority mask")
+	mask_opt.tooltip_text = "Show the picture, or its priority screen: bands 4-15 say what is in front, colors 0-3 are control lines (black blocks, blue water, green and cyan triggers). P toggles."
+	mask_opt.item_selected.connect(func(idx): set_show_mask(idx == 1))
+	_add_labeled(bar, "Show:", mask_opt)
+
 	var scale_opt = OptionButton.new()
-	scale_opt.position = Vector2(200, 10)
-	scale_opt.add_item("Original")
-	scale_opt.add_item("2x Scaler")
-	scale_opt.add_item("4x Scaler")
+	scale_opt.add_item("1x (original)")
+	scale_opt.add_item("2x smoothed")
+	scale_opt.add_item("4x smoothed")
 	scale_opt.selected = 0
-	
+	scale_opt.tooltip_text = "Picture resolution: original pixels, or redrawn at 2x/4x with smoothed lines. Also used by the game."
+
 	if has_node("Renderer"):
 		$Renderer.auto_scaling = false
 		$Renderer.scaler = 1
-	
+
 	scale_opt.item_selected.connect(func(idx):
 		if has_node("Renderer"):
 			$Renderer.auto_scaling = false
 			$Renderer.scaler = [1, 2, 4][idx]
-			
+
 			if not $Renderer.drawing_commands.is_empty():
 				$Renderer.set_data($Renderer.drawing_commands)
 				# Re-render objects with new scaler
 				if image_list.size() > 0:
 					show_room_objects(image_list[image_index].id)
 	)
-	canvas.add_child(scale_opt)
-	
+	_add_labeled(bar, "Scaling:", scale_opt)
+
 	var color_opt = OptionButton.new()
-	color_opt.position = Vector2(350, 10) # Position next to scale_opt
-	color_opt.add_item("Original")
+	color_opt.add_item("Original (EGA)")
 	color_opt.add_item("Enhanced")
 	color_opt.selected = 0 # Default to original
-	
+	color_opt.tooltip_text = "Color palette for pictures, views and the game"
+
 	if has_node("Renderer"):
 		$Renderer.use_enhanced_palette = false # Ensure default is original
-	
+
 	color_opt.item_selected.connect(func(idx):
 		if has_node("Renderer"):
 			# idx 0 for Original, 1 for Enhanced
-			$Renderer.use_enhanced_palette = (idx == 1) 
-			
+			$Renderer.use_enhanced_palette = (idx == 1)
+
 			if not $Renderer.drawing_commands.is_empty():
 				$Renderer.set_data($Renderer.drawing_commands)
 		if browse_views:
 			show_view_by_index(view_index)
 	)
-	canvas.add_child(color_opt)
-	
+	_add_labeled(bar, "Palette:", color_opt)
+
+	var rep_check = CheckBox.new()
+	rep_check.text = "Replacement images"
+	rep_check.tooltip_text = "Use hr_views/picture_<nr>.* and view_<nr>.* images from the game folder in place of pictures and views"
+	rep_check.button_pressed = replace_images
+	rep_check.toggled.connect(func(on):
+		replace_images = on
+		if browse_views:
+			show_view_by_index(view_index)
+		elif not image_list.is_empty():
+			show_image_by_index(image_index)
+	)
+	_dark_backdrop(rep_check)
+	bar.add_child(rep_check)
+
 	file_dialog = FileDialog.new()
 	file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -105,60 +149,64 @@ func setup_ui():
 	)
 	canvas.add_child(file_dialog)
 
+	# Settings that only apply when the game runs
 	var sound_opt = OptionButton.new()
-	sound_opt.position = Vector2(480, 10)
-	sound_opt.add_item("PC Speaker")
+	sound_opt.add_item("PC speaker")
 	sound_opt.add_item("Tandy 3-voice")
 	sound_opt.selected = 1 if sound_mode == AGISound.Mode.TANDY else 0
+	sound_opt.tooltip_text = "Game sound: PC speaker (one voice) or Tandy (three voices and noise)"
 	sound_opt.item_selected.connect(func(idx):
 		sound_mode = AGISound.Mode.TANDY if idx == 1 else AGISound.Mode.PC_SPEAKER
 	)
-	canvas.add_child(sound_opt)
-
-	var start_btn = Button.new()
-	start_btn.text = "Start Game"
-	start_btn.position = Vector2(640, 10)
-	start_btn.pressed.connect(start_game)
-	canvas.add_child(start_btn)
+	_add_labeled(bar, "Game sound:", sound_opt)
 
 	var text_check = CheckBox.new()
 	text_check.text = "Hi-res text"
-	text_check.position = Vector2(750, 10)
+	text_check.tooltip_text = "Draw the game's text with a smooth font instead of the 8x8 bitmap font"
 	text_check.button_pressed = hires_text
 	text_check.toggled.connect(func(on): hires_text = on)
-	canvas.add_child(text_check)
+	_dark_backdrop(text_check)
+	bar.add_child(text_check)
 
-	var rep_check = CheckBox.new()
-	rep_check.text = "Replacement images"
-	rep_check.tooltip_text = "Use hr_views/picture_<nr>.* and view_<nr>.* images from the game folder in place of pictures and views"
-	rep_check.position = Vector2(870, 10)
-	rep_check.button_pressed = replace_images
-	rep_check.toggled.connect(func(on):
-		replace_images = on
-		if browse_views:
-			show_view_by_index(view_index)
-		elif not image_list.is_empty():
-			show_image_by_index(image_index)
-	)
-	canvas.add_child(rep_check)
+	var start_btn = Button.new()
+	start_btn.text = "Start Game"
+	start_btn.tooltip_text = "Run the game with these settings"
+	start_btn.pressed.connect(start_game)
+	bar.add_child(start_btn)
 
-	mode_opt = OptionButton.new()
-	mode_opt.position = Vector2(1090, 10)
-	mode_opt.add_item("Pictures")
-	mode_opt.add_item("Views")
-	mode_opt.tooltip_text = "Browse pictures or view sprites (V). F12 saves a screenshot."
-	mode_opt.item_selected.connect(func(idx): set_browse_views(idx == 1))
-	canvas.add_child(mode_opt)
+	var quit_btn = Button.new()
+	quit_btn.text = "Quit"
+	quit_btn.tooltip_text = "Close the program"
+	quit_btn.pressed.connect(func(): get_tree().quit())
+	bar.add_child(quit_btn)
 
 	# Name of the picture being shown, under the buttons
 	picture_label = Label.new()
-	picture_label.position = Vector2(10, 48)
+	picture_label.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_dark_backdrop(picture_label)
+	picture_label.hide()
+	top.add_child(picture_label)
+
+## Give a label or check box a translucent dark background, so it reads over the picture
+func _dark_backdrop(c: Control) -> void:
 	var bg = StyleBoxFlat.new()
 	bg.bg_color = Color(0, 0, 0, 0.6)
 	bg.set_content_margin_all(4)
-	picture_label.add_theme_stylebox_override("normal", bg)
-	picture_label.hide()
-	canvas.add_child(picture_label)
+	for state in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
+		c.add_theme_stylebox_override(state, bg if state != "focus" else StyleBoxEmpty.new())
+
+## Add control to the toolbar with a caption in front of it
+func _add_labeled(bar: Container, caption: String, control: Control) -> void:
+	var group = HBoxContainer.new()
+	group.add_theme_constant_override("separation", 4)
+	var label = Label.new()
+	label.text = caption
+	label.tooltip_text = control.tooltip_text
+	label.mouse_filter = Control.MOUSE_FILTER_PASS
+	_dark_backdrop(label)
+	group.add_child(label)
+	group.add_child(control)
+	bar.add_child(group)
 
 ## Run the game in current_game_dir with the selected palette. The viewer is
 ## hidden until the game quits.
@@ -271,6 +319,8 @@ func show_image_by_index(idx: int):
 	var rep = resources.get_picture_image(img_info.id) if replace_images else null
 	if rep:
 		picture_label.text += "  —  replacement image"
+	if mask_opt and mask_opt.selected == 1:
+		picture_label.text += "  —  priority mask"
 	if has_node("Renderer"):
 		$Renderer.replacement_image = rep
 		$Renderer.set_data(img_data)
@@ -280,7 +330,8 @@ func show_image_by_index(idx: int):
 
 func show_room_objects(room_idx: int):
 	if not objects_container: return
-	
+	objects_container.visible = not (has_node("Renderer") and $Renderer.show_priority)
+
 	# Clear existing objects
 	for child in objects_container.get_children():
 		child.queue_free()
@@ -315,12 +366,28 @@ func load_view_resource(view_id: int) -> PackedByteArray:
 		return PackedByteArray()
 	return resources.get_view_data(view_id)
 
+## Show the picture's priority mask (priority bands and control lines) instead
+## of the picture. Room objects are hidden meanwhile, they aren't part of it.
+func set_show_mask(on: bool):
+	if mask_opt:
+		mask_opt.selected = 1 if on else 0
+	if has_node("Renderer"):
+		$Renderer.set_show_priority(on)
+	if objects_container:
+		objects_container.visible = not on
+	if not browse_views:
+		picture_label.text = picture_label.text.replace("  —  priority mask", "")
+		if on:
+			picture_label.text += "  —  priority mask"
+
 ## Switch the browser between pictures and view sprites
 func set_browse_views(on: bool):
 	browse_views = on
 	if mode_opt:
 		mode_opt.selected = 1 if on else 0
 	view_browser.visible = on
+	if mask_opt:
+		mask_opt.disabled = on
 	if has_node("Renderer"):
 		$Renderer.visible = not on
 	if on:
@@ -346,9 +413,23 @@ func show_view_by_index(idx: int):
 
 ## Save what is on screen (browser, game or disk viewer) as a PNG under
 ## user://screenshots, named after the game and what is shown. While browsing
-## views it saves the view's sprite sheet (AGIViewBrowser.sprite_sheet()) instead.
+## views it saves the view's sprite sheet (AGIViewBrowser.sprite_sheet()) instead,
+## and while browsing pictures only the picture area, without the UI.
 func save_screenshot():
+	var picture_only = not game_layer and not browse_views and not image_list.is_empty()
+	if picture_only:
+		# Hide the UI for one frame and crop the screen to the 160x168 picture area
+		ui_layer.hide()
+		await RenderingServer.frame_post_draw
 	var img = get_viewport().get_texture().get_image()
+	if picture_only:
+		ui_layer.show()
+		var r = $Renderer
+		var size = Vector2(160, 168) * r.scale * r.display_scaler
+		var rect = Rect2i(Vector2i(r.global_position.round()), Vector2i(size.round()))
+		rect = rect.intersection(Rect2i(Vector2i.ZERO, img.get_size()))
+		if rect.has_area():
+			img = img.get_region(rect)
 	DirAccess.make_dir_recursive_absolute(SCREENSHOT_DIR)
 	var what = "screen"
 	if game_layer:
@@ -391,6 +472,9 @@ func _input(event: InputEvent):
 	if event is InputEventKey and event.pressed:
 		if event.keycode == KEY_V and not event.echo:
 			set_browse_views(not browse_views)
+			get_tree().root.set_input_as_handled()
+		elif event.keycode == KEY_P and not event.echo and not browse_views:
+			set_show_mask(mask_opt.selected == 0)
 			get_tree().root.set_input_as_handled()
 		elif browse_views and event.keycode in [KEY_RIGHT, KEY_LEFT]:
 			show_view_by_index(view_index + (1 if event.keycode == KEY_RIGHT else -1))

@@ -67,17 +67,21 @@ func _ready() -> void:
 	_title.clip_text = true
 	_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	top.add_child(_title)
+	top.add_child(_caption("Colors:"))
 	_color_opt = OptionButton.new()
+	_color_opt.tooltip_text = "Dots: Apple II artifact colors pixel by pixel. Mixed colors: dithered fills as one solid color (C)"
 	_color_opt.focus_mode = Control.FOCUS_NONE
 	_color_opt.add_item("Dots")
 	_color_opt.add_item("Mixed colors")
 	_color_opt.selected = 1 if mixed_colors else 0
 	_color_opt.item_selected.connect(func(i): _set_mixed(i == 1))
 	top.add_child(_color_opt)
+	top.add_child(_caption("Scaling:"))
 	_scale_opt = OptionButton.new()
+	_scale_opt.tooltip_text = "Picture resolution: original pixels, or redrawn at 2x/4x with smoothed lines (S)"
 	_scale_opt.focus_mode = Control.FOCUS_NONE
 	for k in SCALES:
-		_scale_opt.add_item("%dx" % k)
+		_scale_opt.add_item("%dx (original)" % k if k == 1 else "%dx smoothed" % k)
 	_scale_opt.selected = maxi(0, SCALES.find(picture_scale))
 	_scale_opt.item_selected.connect(func(i): _set_scale(SCALES[i]))
 	top.add_child(_scale_opt)
@@ -143,6 +147,12 @@ func show_entry(i: int) -> void:
 	_aspect.ratio = float(tex.get_width()) / tex.get_height() * PIXEL_ASPECT
 	_title.text = "%s   (%d / %d)" % [e.label, index + 1, game.entries.size()]
 	_description.text = e.description
+
+## A toolbar caption for the control after it
+func _caption(text: String) -> Label:
+	var label = Label.new()
+	label.text = text
+	return label
 
 func _set_mixed(on: bool) -> void:
 	mixed_colors = on
