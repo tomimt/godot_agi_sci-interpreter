@@ -46,7 +46,7 @@ Any other proportion is stretched to fit and gives a warning in Godot's Output p
 
 If a room has several overlays, only the image of the last one that has an image is used. In the browser, each picture shows its own image on its own.
 
-**Getting a template.** In picture mode, F12 saves only the picture area, without the toolbar or labels, at the size it has in the window. For a sharper template, first pick "4x Scaler" and make the window large. The room objects the browser shows are also in the image, so pick a picture without them or paint over them.
+**Getting a template.** In picture mode, F12 saves only the picture area, without the toolbar or labels, at the size it has in the window. For a sharper template, first pick "4x Scaler" and make the window large.
 
 ## Views (sprites)
 

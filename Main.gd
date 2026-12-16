@@ -2,11 +2,9 @@ extends Node2D
 
 var image_list = []
 var resources: AGIResources # the loaded game's resources (v2 or v3)
-var object_list = [] # Stores {id, room} from OBJECT file
 var image_index = 0
 var current_game_dir = "res://agi_data"
 var file_dialog: FileDialog
-var objects_container: Node2D
 var ui_layer: CanvasLayer
 var game_layer: CanvasLayer # holds the running AGIGame, if any
 var sound_mode := AGISound.Mode.TANDY # sound for the game: PC speaker or Tandy
@@ -20,7 +18,6 @@ var view_browser: AGIViewBrowser
 var mode_opt: OptionButton
 var mask_opt: OptionButton
 const SCREENSHOT_DIR = "user://screenshots"
-const AGIView = preload("res://AGIView.gd")
 
 func _ready():
 	print("=== AGI Viewer Starting ===")
@@ -91,9 +88,6 @@ func setup_ui():
 
 			if not $Renderer.drawing_commands.is_empty():
 				$Renderer.set_data($Renderer.drawing_commands)
-				# Re-render objects with new scaler
-				if image_list.size() > 0:
-					show_room_objects(image_list[image_index].id)
 	)
 	_add_labeled(bar, "Scaling:", scale_opt)
 
@@ -285,16 +279,7 @@ func try_load_images():
 	for i in resources.view_dir.size():
 		if resources.has_view(i):
 			view_ids.append(i)
-	object_list.clear()
-	for i in resources.object_rooms.size():
-		object_list.append({"id": i, "room": resources.object_rooms[i]})
-	print("Loaded %d pictures, %d objects" % [image_list.size(), object_list.size()])
-
-	# Setup Objects Container
-	if has_node("Renderer"):
-		if objects_container: objects_container.queue_free()
-		objects_container = Node2D.new()
-		$Renderer.add_child(objects_container)
+	print("Loaded %d pictures, %d views" % [image_list.size(), view_ids.size()])
 
 	if image_list.size() > 0:
 		show_image_by_index(0)
@@ -324,57 +309,16 @@ func show_image_by_index(idx: int):
 	if has_node("Renderer"):
 		$Renderer.replacement_image = rep
 		$Renderer.set_data(img_data)
-		show_room_objects(img_info.id) # Show objects for this room
 	else:
 		printerr("  Renderer node not found!")
 
-func show_room_objects(room_idx: int):
-	if not objects_container: return
-	objects_container.visible = not (has_node("Renderer") and $Renderer.show_priority)
-
-	# Clear existing objects
-	for child in objects_container.get_children():
-		child.queue_free()
-		
-	var scaler = 1
-	if has_node("Renderer"):
-		scaler = $Renderer.display_scaler
-		
-	# Show inventory items/objects that start in this room
-	# Note: Without Logic scripts, we don't know X/Y. We will tile them at the top.
-	var x_pos = 10
-	var y_pos = 30
-	
-	for obj in object_list:
-		if obj.room == room_idx:
-			# Heuristic: Often Object ID matches View ID for inventory items
-			var view_data = load_view_resource(obj.id)
-			if view_data:
-				var obj_node = AGIView.new()
-				objects_container.add_child(obj_node)
-				obj_node.set_data(view_data, 0, 0)
-				obj_node.scale = Vector2(scaler, scaler)
-				obj_node.position = Vector2(x_pos * scaler, y_pos * scaler)
-				
-				x_pos += 20
-				if x_pos > 140:
-					x_pos = 10
-					y_pos += 20
-
-func load_view_resource(view_id: int) -> PackedByteArray:
-	if resources == null or not resources.has_view(view_id):
-		return PackedByteArray()
-	return resources.get_view_data(view_id)
-
 ## Show the picture's priority mask (priority bands and control lines) instead
-## of the picture. Room objects are hidden meanwhile, they aren't part of it.
+## of the picture.
 func set_show_mask(on: bool):
 	if mask_opt:
 		mask_opt.selected = 1 if on else 0
 	if has_node("Renderer"):
 		$Renderer.set_show_priority(on)
-	if objects_container:
-		objects_container.visible = not on
 	if not browse_views:
 		picture_label.text = picture_label.text.replace("  —  priority mask", "")
 		if on:

@@ -585,6 +585,9 @@ func _continue_cycle() -> void:
 	_set_var(V_KEY, 0)
 
 func _new_room(room: int) -> void:
+	# new.room stops the sound (ScummVM newRoom: _sound->stopSound()), so intro
+	# music ends when the game moves on, even if the logic doesn't stop it
+	_stop_sound()
 	for o in objs:
 		o.flags &= ~(F_ANIMATED | F_DRAWN)
 		o.flags |= F_UPDATE
