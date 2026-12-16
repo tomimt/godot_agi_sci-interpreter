@@ -2274,7 +2274,11 @@ func _cmd_status() -> int:
 		return _begin_wait(Wait.INVENTORY, {})
 	return _begin_wait(Wait.ANY_KEY, {"inventory": true})
 
+## Draws the inventory list. The text attribute is restored afterwards: it is
+## also redrawn while the player moves the selection, and leaving it black on
+## white turned the input line white once the game resumed.
 func _draw_inventory() -> void:
+	var saved = Vector2i(text_fg, text_bg)
 	cur_row = 0
 	cur_col = 11
 	text_fg = 0
@@ -2291,8 +2295,8 @@ func _draw_inventory() -> void:
 		cur_row = it.row
 		cur_col = it.col
 		_display_text(it.name)
-	text_fg = 0
-	text_bg = 15
+	text_fg = saved.x
+	text_bg = saved.y
 
 func _inventory_key(key: int) -> void:
 	var delta = 0
