@@ -1,0 +1,32 @@
+{
+	"game_id": "KQ1",
+	"about": "Hints for King's Quest 1 (AGI). Flags: 60 = the king has given the quest (logic 53), 69 = dagger taken from under the rock (logic 3), 176 = bucket taken from the well (logics 12 and 49).",
+	"hints": [
+		{
+			"id": "start",
+			"question": "I don't know what to do.",
+			"when": {"flags_clear": [60]},
+			"levels": [
+				"Look around a bit.",
+				"Maybe you should try the castle.",
+				"Go to the castle and speak with the king."
+			]
+		},
+		{
+			"id": "bucket",
+			"question": "How can I get the bucket?",
+			"when": {"flags_set": [60], "flags_clear": [176]},
+			"levels": [
+				"You need something sharp.",
+				[
+					{"when": {"has": ["dagger"]}, "text": "Something sharp... maybe you should check your inventory."},
+					{"text": "There's a dagger somewhere. Keep looking around."}
+				],
+				[
+					{"when": {"has": ["dagger"]}, "text": "Use the dagger on the rope: stand by the well and type CUT ROPE."},
+					{"text": "There's a dagger under the rock just left of the king's castle."}
+				]
+			]
+		}
+	]
+}

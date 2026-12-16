@@ -26,9 +26,12 @@ var _sprite_shader: Shader
 var _mask_texture: ImageTexture
 var _rep_texture: ImageTexture
 var _rep_nr := -1
+var _ov_texture: ImageTexture
+var _ov_nr := -1
 
 var interpreter: AGIInterpreter
 var _texture_rect: TextureRect
+var _aspect: AspectRatioContainer # keeps the screen 4:3 and centered
 var _texture: ImageTexture
 var _hi_texture: ImageTexture
 var _hi_version := -1
@@ -89,6 +92,7 @@ func _ready() -> void:
 	add_child(bg)
 
 	var aspect = AspectRatioContainer.new()
+	_aspect = aspect
 	aspect.ratio = 4.0 / 3.0
 	aspect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	aspect.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -135,6 +139,10 @@ func _ready() -> void:
 ## marked HIRES_MARK take their color from the hi-res picture, which covers the
 ## game area (game_top..game_top + game_height, as fractions of the screen), or
 ## from a replacement picture image (use_rep), which covers the same area.
+## OVERLAY_MARK + color pixels were drawn by an overlay picture and show its
+## original art (hi-res if there is one) under the replacement. An overlay with
+## an image (ov_tex) is blended over every bare-picture pixel: by its alpha
+## (ov_alpha), or with white as transparent when the image has no alpha.
 const PALETTE_SHADER = """
 shader_type canvas_item;
 uniform vec4 palette[16];
@@ -142,20 +150,33 @@ uniform sampler2D hi_tex : filter_nearest;
 uniform bool use_hi = false;
 uniform sampler2D rep_tex : filter_linear;
 uniform bool use_rep = false;
+uniform sampler2D ov_tex : filter_linear;
+uniform bool use_ov = false;
+uniform bool ov_alpha = false;
 uniform float game_top = 0.04;
 uniform float game_height = 0.84;
 void fragment() {
-	int idx = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
+	int raw = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
 	vec4 color;
-	if (idx >= 16) {
-		idx = 0;
+	if (raw >= 16) {
 		vec2 huv = vec2(UV.x, (UV.y - game_top) / game_height);
+		// The original art of this pixel
+		int idx = raw >= 32 ? raw - 32 : 0;
 		if (use_hi) {
 			idx = int(texture(hi_tex, huv).r * 255.0 + 0.5);
 		}
-		color = use_rep ? vec4(texture(rep_tex, huv).rgb, 1.0) : palette[idx & 15];
+		vec4 orig = palette[idx & 15];
+		vec4 rep = use_rep ? vec4(texture(rep_tex, huv).rgb, 1.0) : orig;
+		color = raw == 16 ? rep : orig;
+		if (use_ov) {
+			vec4 ov = texture(ov_tex, huv);
+			// Without an alpha channel, white is the empty background of the
+			// picture: it fades out over the last 15% towards white
+			float a = ov_alpha ? ov.a : clamp((1.0 - min(min(ov.r, ov.g), ov.b)) / 0.15, 0.0, 1.0);
+			color = mix(rep, vec4(ov.rgb, 1.0), a);
+		}
 	} else {
-		color = palette[idx & 15];
+		color = palette[raw & 15];
 	}
 	COLOR = color;
 }
@@ -206,7 +227,9 @@ func _process(delta: float) -> void:
 		return # the game quit during this tick (_on_quit)
 	if _shake_time > 0.0:
 		_shake_time -= delta
-		_texture_rect.position = Vector2(randf_range(-6, 6), randf_range(-4, 4)) if _shake_time > 0.0 else Vector2.ZERO
+		# Shake the container: the screen inside it is centered by the container,
+		# and moving the screen itself would lose that (left-aligned after a shake)
+		_aspect.position = Vector2(randf_range(-6, 6), randf_range(-4, 4)) if _shake_time > 0.0 else Vector2.ZERO
 	if _dirty:
 		_dirty = false
 		_present()
@@ -231,6 +254,7 @@ func _update_hires() -> void:
 		return
 	_hi_version = interpreter.hires_version
 	_update_replacement()
+	_update_overlay_image()
 	_material.set_shader_parameter("game_height", float(AGIInterpreter.SCRIPT_HEIGHT) / AGIInterpreter.SCREEN_H)
 	var hi: PackedByteArray = interpreter.shown_hi
 	if hi.is_empty():
@@ -309,6 +333,24 @@ func _update_replacement() -> void:
 	_rep_texture = ImageTexture.create_from_image(img)
 	_material.set_shader_parameter("rep_tex", _rep_texture)
 	_material.set_shader_parameter("use_rep", true)
+
+## Upload the replacement image of the last overlay picture, if it has one.
+## With transparency it is blended by alpha, otherwise it is shown only where
+## the overlay drew.
+func _update_overlay_image() -> void:
+	var nr = interpreter.shown_over_image
+	if nr == _ov_nr:
+		return
+	_ov_nr = nr
+	var img: Image = interpreter.res.get_picture_image(nr) if nr >= 0 else null
+	if img == null:
+		_material.set_shader_parameter("use_ov", false)
+		return
+	_ov_texture = ImageTexture.create_from_image(img)
+	_material.set_shader_parameter("ov_tex", _ov_texture)
+	# Without transparency, the shader treats white as transparent
+	_material.set_shader_parameter("ov_alpha", img.detect_alpha() != Image.ALPHA_NONE)
+	_material.set_shader_parameter("use_ov", true)
 
 ## A replaced sprite's image is drawn over its cel's rectangle and shows only
 ## where sprite_mask holds its object id, so whatever covers the original

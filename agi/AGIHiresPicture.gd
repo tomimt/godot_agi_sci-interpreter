@@ -54,8 +54,11 @@ func render(data: PackedByteArray, vis: PackedByteArray, pri: PackedByteArray, h
 	_row_of.resize(hi_h)
 	for y in range(hi_h):
 		_row_of[y] = (y / scale) * WIDTH
+	var before = PackedByteArray() if clear else vis.duplicate()
 	decode(data, vis, pri, clear)
 	_patch_gaps()
+	if not clear:
+		_patch_overlay(before)
 
 # --- Hooks into the exact decoder ----------------------------------------------------
 
@@ -279,6 +282,27 @@ func _hi_fill(x: int, y: int, color: int) -> void:
 						in_span = true
 				else:
 					in_span = false
+
+## After an overlay: where it changed a low-res pixel, hi-res pixels still showing
+## the old color take the new one. Hi-res fills only spread over white, so an
+## overlay drawn over a finished picture (KQ1's beanstalk) would otherwise keep
+## only its lines.
+func _patch_overlay(before: PackedByteArray) -> void:
+	if before.size() != vis_buf.size():
+		return
+	for y in range(HEIGHT):
+		for x in range(WIDTH):
+			var i = y * WIDTH + x
+			var old = before[i]
+			var v = vis_buf[i]
+			if v == old:
+				continue
+			var base = y * scale * hi_w + x * scale
+			for dy in range(scale):
+				var row = base + dy * hi_w
+				for dx in range(scale):
+					if hi_buf[row + dx] == old:
+						hi_buf[row + dx] = v
 
 ## Any hi-res pixel still white whose low-res pixel isn't white takes the low-res
 ## color: regions the hi-res fill couldn't reach, or smoothed lines missed.

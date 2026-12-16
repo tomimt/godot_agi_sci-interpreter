@@ -36,7 +36,15 @@ Any other proportion is stretched to fit and gives a warning in Godot's Output p
 
 **What shows through.** Characters and other moving objects are drawn on top of your picture as usual. So are scenery objects that the game stamps onto the background with its own sprites (`add.to.pic`), at their original resolution.
 
-**Limit.** Some rooms are built from two pictures, one drawn over the other (`overlay.pic`). Such rooms show the original graphics, because one image can't stand for both.
+**Rooms built from two pictures.** Some rooms draw a second picture over the first (`overlay.pic`), for example King's Quest 1's meadow (picture 38) once the beanstalk (picture 84) has grown. Each picture can have its own image:
+
+- The first picture's image (`picture_38`) is the background. Make it opaque and leave out what the second picture adds: it is also shown before the beanstalk grows.
+- The second picture's image (`picture_84`) is drawn on top, in one of two ways:
+  - **With a transparent background** (PNG or WebP with alpha): it is blended over the room by its alpha, so you decide the exact outline. This is the better choice.
+  - **Opaque, on a white background:** white counts as transparent, as it does in AGI pictures (nearly white fades out, so anti-aliased edges don't leave a halo). Anything else in the image, including other colors around the object, is drawn over the room. White highlights inside the object also turn transparent, so use a slightly off-white for them, or save the image with a transparent background.
+- Without an image for the second picture, its pixels keep the original art (smoothed at 2x/4x).
+
+If a room has several overlays, only the image of the last one that has an image is used. In the browser, each picture shows its own image on its own.
 
 **Getting a template.** In picture mode, F12 saves only the picture area, without the toolbar or labels, at the size it has in the window. For a sharper template, first pick "4x Scaler" and make the window large. The room objects the browser shows are also in the image, so pick a picture without them or paint over them.
 

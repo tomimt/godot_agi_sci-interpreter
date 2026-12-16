@@ -108,7 +108,7 @@ const LOOP_TABLE_2 = [4, 4, 0, 0, 0, 4, 1, 1, 1]
 const LOOP_TABLE_4 = [4, 3, 0, 0, 0, 2, 1, 1, 1]
 
 # Waiting states ("inner loops" of the original interpreter)
-enum Wait { NONE, MESSAGE, ANY_KEY, STRING, NUMBER, INVENTORY, MENU, CONFIRM, SAVE_DIALOG }
+enum Wait { NONE, MESSAGE, ANY_KEY, STRING, NUMBER, INVENTORY, MENU, CONFIRM, SAVE_DIALOG, HINTS }
 
 # --- Screen objects -----------------------------------------------------------
 
@@ -191,18 +191,27 @@ var _decoder := AGIPictureDecoder.new()
 # render_screen() marks game-area pixels that still show the bare picture with
 # HIRES_MARK, and the front end draws shown_hi there.
 const HIRES_MARK = 16
+# OVERLAY_MARK + color: bare-picture pixel that an overlay.pic changed, while a
+# replacement image is shown. The front end draws the overlay's own image there,
+# if it has one, otherwise the original art (hi-res if there is a hi-res picture).
+const OVERLAY_MARK = 32
 var hires_scale := 1
 var pic_hi := PackedByteArray() # (160*s)x(168*s) visual indices
-var pic_raw := PackedByteArray() # pic_vis as decoded, before add.to.pic
+var pic_raw := PackedByteArray() # pic_vis as decoded, without add.to.pic (unless a later overlay drew over it)
+var pic_over := PackedByteArray() # 1 where an overlay.pic changed the picture since draw.pic
+var shown_over := PackedByteArray()
 var shown_hi := PackedByteArray()
 var shown_raw := PackedByteArray()
 var hires_version := 0 # bumped when shown_hi changes
 # Replacement pictures (hr_views/picture_<nr>.*, see AGIResources): when on and
 # the shown picture has one, shown_pic_image is its number and render_screen()
-# marks the bare-picture pixels with HIRES_MARK as for the hi-res picture. Only
-# a picture drawn with draw.pic alone qualifies (overlay.pic makes it -1).
+# marks the bare-picture pixels with HIRES_MARK as for the hi-res picture. The
+# image stands for the picture of draw.pic; pixels later overlays (overlay.pic)
+# change are marked OVERLAY_MARK + color. shown_over_image is the last overlay
+# picture that has an image (drawn over them, or blended by its alpha), or -1.
 var replace_pictures := false
 var shown_pic_image := -1
+var shown_over_image := -1
 # Replacement views (hr_views/view_<nr>.*, see AGIResources): sprites whose cel
 # has a replacement are not drawn into comp_vis. comp_mask (160x168) holds
 # object nr + 1 where such a sprite is visible (same priority and control line
@@ -262,6 +271,12 @@ var _window_cancelled := false
 # Menu
 var menus: Array = [] # {name, col, items: [{text, slot, enabled}]}
 var menu_submitted := false
+## Hints menu item (AGIHints, res://hints/<game id>.json): its menu slot, the
+## loaded hints and, per hint id, the highest level the player has seen (0-based)
+const HINT_SLOT = -2
+var _hints: AGIHints = null
+var _hints_for = null # game id the hints were loaded for
+var hint_levels := {}
 var _menu_cur := 0
 var _menu_item := 0
 var _menu_pending := false
@@ -307,6 +322,7 @@ func _init_game(restart: bool) -> void:
 	strings = PackedStringArray()
 	strings.resize(25)
 	object_locations = res.object_rooms.duplicate()
+	hint_levels = {}
 	# Games skip their setup (set.key, set.menu) when restart.game sets the restart
 	# flag, so key mappings and the menu survive a restart, as in ScummVM
 	if not restart:
@@ -343,7 +359,10 @@ func _init_game(restart: bool) -> void:
 	pic_hi = PackedByteArray()
 	shown_hi = PackedByteArray()
 	shown_raw = PackedByteArray()
+	pic_over = PackedByteArray()
+	shown_over = PackedByteArray()
 	shown_pic_image = -1
+	shown_over_image = -1
 	hires_version += 1
 	_pic_log = []
 
@@ -1138,7 +1157,9 @@ func _command(op: int, p: PackedByteArray) -> int:
 		0x9D: # set.menu.item
 			if not menu_submitted and not menus.is_empty():
 				menus[-1].items.append({"text": _message(p[0]), "slot": p[1], "enabled": true})
-		0x9E: menu_submitted = true
+		0x9E: # submit.menu
+			menu_submitted = true
+			_add_hint_menu()
 		0x9F, 0xA0: # enable.item / disable.item
 			for m in menus:
 				for it in m.items:
@@ -1595,6 +1616,8 @@ func _draw_pic(nr: int, clear: bool) -> void:
 		_pic_log = [["draw", nr]]
 	else:
 		_pic_log.append(["overlay", nr])
+	var track = hires_scale > 1 or replace_pictures
+	var before = pic_vis.duplicate() if track and not clear else PackedByteArray()
 	if _decoder is AGIHiresPicture:
 		_decoder.render(data, pic_vis, pic_pri, pic_hi, clear)
 		pic_hi = _decoder.hi_buf
@@ -1602,8 +1625,18 @@ func _draw_pic(nr: int, clear: bool) -> void:
 		_decoder.decode(data, pic_vis, pic_pri, clear)
 	pic_vis = _decoder.vis_buf
 	pic_pri = _decoder.pri_buf
-	if hires_scale > 1 or replace_pictures:
-		pic_raw = pic_vis.duplicate()
+	if track:
+		if clear or pic_raw.size() != pic_vis.size() or before.size() != pic_vis.size():
+			pic_raw = pic_vis.duplicate()
+			pic_over = PackedByteArray()
+			pic_over.resize(pic_vis.size())
+		else:
+			# Only what the overlay changed counts as picture: add.to.pic
+			# pixels it left alone stay out of pic_raw
+			for i in pic_vis.size():
+				if pic_vis[i] != before[i]:
+					pic_raw[i] = pic_vis[i]
+					pic_over[i] = 1
 	picture_shown = false
 
 func _show_pic() -> void:
@@ -1614,7 +1647,9 @@ func _show_pic() -> void:
 		if hires_scale > 1:
 			shown_hi = pic_hi.duplicate()
 		shown_raw = pic_raw.duplicate()
+		shown_over = pic_over.duplicate()
 		shown_pic_image = _replacement_picture()
+		shown_over_image = _overlay_picture_image()
 		hires_version += 1
 	# The picture is rendered over the whole game area, erasing text there
 	for row in range(game_row, mini(TEXT_ROWS, game_row + 21)):
@@ -1626,10 +1661,16 @@ func _show_pic() -> void:
 func _replacement_picture() -> int:
 	if not replace_pictures or _pic_log.is_empty() or _pic_log[0][0] != "draw":
 		return -1
-	for e in _pic_log:
-		if e[0] == "overlay":
-			return -1
 	return _pic_log[0][1] if res.has_picture_image(_pic_log[0][1]) else -1
+
+## The last overlay picture with a replacement image, or -1
+func _overlay_picture_image() -> int:
+	if not replace_pictures or _pic_log.is_empty() or _pic_log[0][0] != "draw":
+		return -1
+	for i in range(_pic_log.size() - 1, 0, -1):
+		if _pic_log[i][0] == "overlay" and res.has_picture_image(_pic_log[i][1]):
+			return _pic_log[i][1]
+	return -1
 
 func _add_to_pic(view_nr: int, loop_nr: int, cel_nr: int, x: int, y: int, pri: int, border: int) -> void:
 	_pic_log.append(["add", [view_nr, loop_nr, cel_nr, x, y, pri, border]])
@@ -2058,6 +2099,8 @@ func _process_wait_keys() -> void:
 				_menu_key(key)
 			Wait.SAVE_DIALOG:
 				_save_dialog_key(key)
+			Wait.HINTS:
+				_hints_key(key)
 
 ## Keys mapped by set.key still count while a message window or text input waits
 ## (ScummVM runs handleController before the inner loop sees the key). Enter and
@@ -2121,6 +2164,8 @@ func _finish_wait() -> void:
 			menu_overlay = []
 			menu_box = {}
 			_finish_save_dialog(data)
+		Wait.HINTS:
+			_close_window()
 
 func _confirm(msg: String, what: String) -> int:
 	_draw_message_box(msg, -1, -1, -1)
@@ -2302,6 +2347,10 @@ func _cmd_obj_status(n: int) -> int:
 
 # --- Parser -----------------------------------------------------------------------
 
+## Accept any Rumplestiltskin spelling as the gnome's name in King's Quest 1
+var easy_gnome_name := true
+var _gnome_word_id := -1 # -1 = not looked up yet, 0 = not in this game
+
 const _SEPARATORS = " ,.?!();:[]{}"
 const _INVALID = "'`-\\\""
 
@@ -2326,6 +2375,13 @@ func _parse(input: String) -> void:
 				break
 	clean = clean.strip_edges(false, true)
 	var lower = clean.to_lower()
+	if easy_gnome_name:
+		var gnome = _gnome_name_word(lower)
+		if gnome > 0:
+			ego_words = [[clean, gnome]]
+			_set_flag(FL_ENTERED_CLI, true)
+			_set_flag(FL_SAID_ACCEPTED, false)
+			return
 	var pos = 0
 	var len = lower.length()
 	while pos < len:
@@ -2342,6 +2398,42 @@ func _parse(input: String) -> void:
 		pos += flen
 	_set_flag(FL_ENTERED_CLI, ego_words.size() > 0)
 	_set_flag(FL_SAID_ACCEPTED, false)
+
+## King's Quest 1's gnome only takes his name spelled with an upside-down
+## alphabet, "ifnkovhgroghprm". With easy_gnome_name, any spelling of
+## Rumplestiltskin (one or more words, up to two letters off) is read as that
+## word. Works on every version whose dictionary has the word; returns its id,
+## or 0 when the input isn't a Rumplestiltskin or the game has no such word.
+func _gnome_name_word(lower: String) -> int:
+	if _gnome_word_id < 0:
+		_gnome_word_id = 0
+		for entry in res.dictionary.get("i", []):
+			if entry[0] == "ifnkovhgroghprm":
+				_gnome_word_id = entry[1]
+	if _gnome_word_id == 0:
+		return 0
+	var letters = ""
+	for ch in lower:
+		if ch >= "a" and ch <= "z":
+			letters += ch
+	if letters.length() < 12 or letters.length() > 18:
+		return 0
+	for name in ["rumpelstiltskin", "rumplestiltskin", "rumpelstilzchen"]:
+		if _edit_distance(letters, name) <= 2:
+			return _gnome_word_id
+	return 0
+
+static func _edit_distance(a: String, b: String) -> int:
+	var prev = PackedInt32Array()
+	for j in b.length() + 1:
+		prev.append(j)
+	for i in a.length():
+		var cur = PackedInt32Array([i + 1])
+		for j in b.length():
+			var cost = 0 if a[i] == b[j] else 1
+			cur.append(mini(mini(prev[j + 1] + 1, cur[j] + 1), prev[j] + cost))
+		prev = cur
+	return prev[b.length()]
 
 ## Returns [word id (-1 unknown, 0 ignore), length consumed]
 func _find_word(s: String, start: int) -> Array:
@@ -2422,6 +2514,10 @@ func _menu_key(key: int) -> void:
 			return
 		AGI_KEY_ENTER:
 			if _menu_item < items.size() and items[_menu_item].enabled:
+				if items[_menu_item].slot == HINT_SLOT:
+					_finish_wait()
+					_open_hints()
+					return
 				controller_occurred[items[_menu_item].slot] = 1
 				_finish_wait()
 			return
@@ -2438,6 +2534,82 @@ func _menu_key(key: int) -> void:
 			if items.size() > 0:
 				_menu_item = (_menu_item + 1) % items.size()
 	_build_menu_overlay()
+
+# --- Hints ------------------------------------------------------------------------
+
+func _get_hints() -> AGIHints:
+	if _hints_for != game_id:
+		_hints_for = game_id
+		_hints = AGIHints.load_for(game_id)
+	return _hints
+
+## Called when the game submits its menu: if there are hints for this game, add
+## a Hints item to the Special menu, or a Hints menu when there is none
+func _add_hint_menu() -> void:
+	if _get_hints() == null:
+		return
+	for m in menus:
+		for item in m.items:
+			if item.slot == HINT_SLOT:
+				return # already there (the menu is submitted again after a restart)
+	var target = null
+	for m in menus:
+		if m.name.strip_edges().to_lower() == "special":
+			target = m
+	if target == null:
+		target = {"name": "Hints", "items": []}
+		menus.append(target)
+	var width = 5
+	for item in target.items:
+		width = maxi(width, item.text.length())
+	target.items.append({"text": "Hints".rpad(width), "slot": HINT_SLOT, "enabled": true})
+
+func _open_hints() -> void:
+	var h = _get_hints()
+	var list = h.available(self) if h else []
+	if list.is_empty():
+		_system_message("There are no hints for this situation.")
+	elif list.size() == 1:
+		_show_hint(list, 0)
+	else:
+		var text = "Hints\n"
+		for i in mini(list.size(), 9):
+			text += "\n%d. %s" % [i + 1, list[i].question]
+		text += "\n\nPress the number of a question, or ESC to close."
+		_draw_message_box(text, -1, -1, 34)
+		_begin_wait(Wait.HINTS, {"list": list, "sel": -1})
+
+## Show a hint with every level up to the highest one seen so far
+func _show_hint(list: Array, sel: int) -> void:
+	var e: Dictionary = list[sel]
+	var id = str(e.get("id", e.question))
+	var last = e.levels.size() - 1
+	var level = clampi(int(hint_levels.get(id, 0)), 0, last)
+	hint_levels[id] = level
+	var text = str(e.question) + "\n"
+	for l in level + 1:
+		text += "\n%d. %s" % [l + 1, _hints.level_text(e, l, self)]
+	text += "\n\nENTER for a stronger hint, ESC to close." if level < last else "\n\nPress ESC to close."
+	_draw_message_box(text, -1, -1, 34)
+	_begin_wait(Wait.HINTS, {"list": list, "sel": sel})
+
+func _hints_key(key: int) -> void:
+	var list: Array = _wait_data.list
+	var sel: int = _wait_data.sel
+	if key == AGI_KEY_ESCAPE:
+		_finish_wait()
+	elif sel < 0:
+		var n = key - 0x31 # "1"
+		if n >= 0 and n < mini(list.size(), 9):
+			_show_hint(list, n)
+	elif key == AGI_KEY_ENTER:
+		var e: Dictionary = list[sel]
+		var id = str(e.get("id", e.question))
+		if int(hint_levels.get(id, 0)) < e.levels.size() - 1:
+			hint_levels[id] = int(hint_levels.get(id, 0)) + 1
+			_show_hint(list, sel)
+		else:
+			_finish_wait()
 
 # --- Sound ------------------------------------------------------------------------
 # Like ScummVM's SoundMgr: starting a sound stops the previous one (which sets
@@ -2550,6 +2722,7 @@ func _save_state() -> Dictionary:
 		"pic_log": _pic_log,
 		"text": [text_fg, text_bg, game_row, prompt_row, status_row, status_enabled, prompt_enabled, cursor_char],
 		"last_input": last_input,
+		"hint_levels": hint_levels,
 	}
 
 func _load_state(st: Dictionary) -> void:
@@ -2568,6 +2741,7 @@ func _load_state(st: Dictionary) -> void:
 	text_fg = t[0]; text_bg = t[1]; game_row = t[2]; prompt_row = t[3]; status_row = t[4]
 	status_enabled = t[5]; prompt_enabled = t[6]; cursor_char = t[7]
 	last_input = st.get("last_input", "")
+	hint_levels = st.get("hint_levels", {})
 	var me: Array = st.menu_enabled
 	for m in range(mini(me.size(), menus.size())):
 		for k in range(mini(me[m].size(), menus[m].items.size())):
@@ -2749,7 +2923,8 @@ func render_screen() -> PackedByteArray:
 		if show_obj.size() > 0:
 			src = src.duplicate()
 			_blit_cel(src, show_obj.cel, show_obj.x, show_obj.y)
-		var raw: PackedByteArray = shown_raw if (not show_priority_screen and (not shown_hi.is_empty() or shown_pic_image >= 0)) else PackedByteArray()
+		var rep_on = shown_pic_image >= 0 or shown_over_image >= 0
+		var raw: PackedByteArray = shown_raw if (not show_priority_screen and (not shown_hi.is_empty() or rep_on)) else PackedByteArray()
 		var y0 = game_row * 8
 		for y in range(SCRIPT_HEIGHT):
 			var sy = y0 + y
@@ -2760,7 +2935,10 @@ func render_screen() -> PackedByteArray:
 			for x in range(SCRIPT_WIDTH):
 				var c = src[srow + x]
 				if not raw.is_empty() and raw[srow + x] == c:
-					c = HIRES_MARK
+					if rep_on and not shown_over.is_empty() and shown_over[srow + x] != 0:
+						c += OVERLAY_MARK # drawn by an overlay
+					elif shown_pic_image >= 0 or not shown_hi.is_empty():
+						c = HIRES_MARK
 				fb[drow + x * 2] = c
 				fb[drow + x * 2 + 1] = c
 	_update_sprite_mask()
