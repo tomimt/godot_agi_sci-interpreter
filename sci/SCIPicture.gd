@@ -94,6 +94,7 @@ var _p := PackedByteArray()
 var _c := PackedByteArray()
 var _li := PackedInt32Array()
 var _cur_line := 0
+var _palette_base := 0 # 40 * the EGA palette kDrawPic picked
 
 static func _init_texture() -> void:
 	if not _texture.is_empty():
@@ -123,6 +124,39 @@ func decode(data: PackedByteArray) -> bool:
 	_fix_layered_dither()
 	return ok
 
+## For the game (kDrawPic): draw over existing 320x200 screens (visual colors
+## 0-15, priority, control; packed arrays are copied on write, so the results
+## are in screen_vis(), screen_pri(), screen_ctl()), with EGA palette
+## `palette_no` (0-3). With `clear`, the picture area is first cleared to white
+## visual and priority/control 0, as kDrawPic does without its add-to flag.
+func draw_on(data: PackedByteArray, v: PackedByteArray, p: PackedByteArray, c: PackedByteArray, clear: bool, palette_no := 0) -> bool:
+	_init_texture()
+	_v = v
+	_p = p
+	_c = c
+	if clear:
+		for i in range(PORT_TOP * SCREEN_W, SCREEN_W * SCREEN_H):
+			_v[i] = 15
+			_p[i] = 0
+			_c[i] = 0
+	_li = PackedInt32Array(); _li.resize(SCREEN_W * SCREEN_H)
+	polylines = []
+	_cur_line = 0
+	_palette_base = clampi(palette_no, 0, 3) * 40
+	var ok = _draw_vector_data(data)
+	_palette_base = 0
+	raw = _v.slice(PORT_TOP * SCREEN_W)
+	_dither()
+	return ok
+
+func screen_vis() -> PackedByteArray:
+	return _v
+
+func screen_pri() -> PackedByteArray:
+	return _p
+
+func screen_ctl() -> PackedByteArray:
+	return _c
 ## Artists often fill with a dither of white and a color X, then fill again over
 ## the white half with Y: the screen shows an X/Y checkerboard, but raw holds
 ## white/X bytes next to Y bytes, so mixing raw bytes leaves a checkerboard. Such
@@ -208,7 +242,8 @@ func _draw_vector_data(data: PackedByteArray) -> bool:
 		match op:
 			0xF0: # set color
 				if pos >= size: return false
-				color = palettes[data[pos]] if data[pos] < palettes.size() else 0 # from palette 0 on
+				var ci = _palette_base + data[pos]
+				color = palettes[ci] if ci < palettes.size() else 0 # from the chosen palette on
 				pos += 1
 				color = (color ^ (color << 4)) & 0xFF
 			0xF1: # disable visual

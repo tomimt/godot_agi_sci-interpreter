@@ -8,6 +8,8 @@ var file_dialog: FileDialog
 var ui_layer: CanvasLayer
 var game_layer: CanvasLayer # holds the running AGIGame, if any
 var sound_mode := AGISound.Mode.TANDY # sound for the game: PC speaker or Tandy
+var sound_choice := 1 # Game sound dropdown: 0 PC speaker, 1 Tandy, 2 AdLib, 3 Sound Blaster (SCI only)
+var sound_opt: OptionButton
 var hires_text := false # game text drawn with a scalable font
 var replace_images := false # pictures and views from hr_views/picture_<nr>.*, view_<nr>.* when present
 var picture_label: Label # shows which picture the browser is on
@@ -20,6 +22,12 @@ var mask_opt: OptionButton
 var start_btn: Button
 var dither_opt: OptionButton # SCI: "Dithered" / "Mixed colors"
 const SCREENSHOT_DIR = "user://screenshots"
+const RECENT_FILE = "user://recent_games.cfg"
+const RECENT_MAX = 10
+const RECENT_CLEAR_ID = 1000 # menu ids past the list entries
+const RECENT_EMPTY_ID = 1001
+var recent_games: Array = [] # most recently opened game folders first
+var recent_btn: MenuButton
 
 func _ready():
 	print("=== AGI Viewer Starting ===")
@@ -57,6 +65,15 @@ func setup_ui():
 	btn.tooltip_text = "Open an AGI game folder (or Amiga .adf images, or Apple II / Atari disk images of a Hi-Res Adventure)"
 	btn.pressed.connect(func(): file_dialog.popup_centered())
 	bar.add_child(btn)
+
+	# Quick list of the game folders opened before
+	recent_btn = MenuButton.new()
+	recent_btn.text = "Recent ▾"
+	recent_btn.flat = false
+	recent_btn.tooltip_text = "Open a game folder you have opened before"
+	recent_btn.get_popup().id_pressed.connect(_on_recent_pressed)
+	bar.add_child(recent_btn)
+	_load_recent()
 
 	mode_opt = OptionButton.new()
 	mode_opt.add_item("Pictures")
@@ -142,29 +159,18 @@ func setup_ui():
 	file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	file_dialog.size = Vector2(600, 500)
-	file_dialog.dir_selected.connect(func(path):
-		# Apple II disk images (Sierra Hi-Res Adventure): open the picture viewer
-		if not ADLHiRes6.find_disk_images(path).is_empty():
-			open_disk_viewer(path)
-			return
-		current_game_dir = path
-		image_list.clear()
-		image_index = 0
-		view_index = 0
-		try_load_images()
-	)
+	file_dialog.dir_selected.connect(open_game_folder)
 	canvas.add_child(file_dialog)
 
 	# Settings that only apply when the game runs
-	var sound_opt = OptionButton.new()
-	sound_opt.add_item("PC speaker")
-	sound_opt.add_item("Tandy 3-voice")
-	sound_opt.selected = 1 if sound_mode == AGISound.Mode.TANDY else 0
-	sound_opt.tooltip_text = "Game sound: PC speaker (one voice) or Tandy (three voices and noise)"
+	sound_opt = OptionButton.new()
+	sound_opt.tooltip_text = "Game sound: PC speaker (one voice), Tandy (three voices), and for SCI games with AdLib music AdLib (nine FM voices) or Sound Blaster (AdLib plus digitized sound effects)"
 	sound_opt.item_selected.connect(func(idx):
-		sound_mode = AGISound.Mode.TANDY if idx == 1 else AGISound.Mode.PC_SPEAKER
+		sound_choice = sound_opt.get_item_id(idx)
+		sound_mode = AGISound.Mode.PC_SPEAKER if sound_choice == 0 else AGISound.Mode.TANDY
 	)
 	_add_labeled(bar, "Game sound:", sound_opt)
+	_update_sound_options(false)
 
 	var text_check = CheckBox.new()
 	text_check.text = "Hi-res text"
@@ -193,6 +199,84 @@ func setup_ui():
 	picture_label.hide()
 	top.add_child(picture_label)
 
+## Open a game folder: an AGI or SCI game in the browser, or Apple II / Atari
+## disk images of a Hi-Res Adventure in the disk viewer. Opened games go to the
+## Recent list.
+func open_game_folder(path: String) -> void:
+	# Apple II disk images (Sierra Hi-Res Adventure): open the picture viewer
+	if not ADLHiRes6.find_disk_images(path).is_empty():
+		_add_recent(path)
+		open_disk_viewer(path)
+		return
+	current_game_dir = path
+	image_list.clear()
+	image_index = 0
+	view_index = 0
+	try_load_images()
+	if resources != null:
+		_add_recent(path)
+
+## Read the Recent list from RECENT_FILE
+func _load_recent() -> void:
+	var cfg = ConfigFile.new()
+	recent_games = []
+	if cfg.load(RECENT_FILE) == OK:
+		for p in cfg.get_value("recent", "folders", []):
+			if p is String and not p in recent_games:
+				recent_games.append(p)
+	_update_recent_menu()
+
+func _save_recent() -> void:
+	var cfg = ConfigFile.new()
+	cfg.set_value("recent", "folders", recent_games)
+	if cfg.save(RECENT_FILE) != OK:
+		printerr("Could not save the recent games list to %s" % RECENT_FILE)
+
+## Put path first in the Recent list
+func _add_recent(path: String) -> void:
+	if path.begins_with("res://"):
+		return
+	path = path.trim_suffix("/").trim_suffix("\\")
+	recent_games.erase(path)
+	recent_games.push_front(path)
+	recent_games.resize(mini(recent_games.size(), RECENT_MAX))
+	_save_recent()
+	_update_recent_menu()
+
+## Rebuild the Recent menu: entry i is recent_games[i], then "Clear list"
+func _update_recent_menu() -> void:
+	if recent_btn == null:
+		return
+	var popup = recent_btn.get_popup()
+	popup.clear()
+	for i in recent_games.size():
+		var p: String = recent_games[i]
+		popup.add_item("%s   (%s)" % [p.get_file(), p.get_base_dir()], i)
+		popup.set_item_tooltip(popup.get_item_index(i), p)
+	if recent_games.is_empty():
+		popup.add_item("(no games opened yet)", RECENT_EMPTY_ID)
+		popup.set_item_disabled(popup.get_item_index(RECENT_EMPTY_ID), true)
+	else:
+		popup.add_separator()
+		popup.add_item("Clear list", RECENT_CLEAR_ID)
+
+func _on_recent_pressed(id: int) -> void:
+	if id == RECENT_CLEAR_ID:
+		recent_games.clear()
+		_save_recent()
+		_update_recent_menu()
+		return
+	if id < 0 or id >= recent_games.size():
+		return
+	var path: String = recent_games[id]
+	if not DirAccess.dir_exists_absolute(path):
+		printerr("Game folder not found, removed from the Recent list: %s" % path)
+		recent_games.remove_at(id)
+		_save_recent()
+		_update_recent_menu()
+		return
+	open_game_folder(path)
+
 ## Give a label or check box a translucent dark background, so it reads over the picture
 func _dark_backdrop(c: Control) -> void:
 	var bg = StyleBoxFlat.new()
@@ -217,7 +301,10 @@ func _add_labeled(bar: Container, caption: String, control: Control) -> void:
 ## Run the game in current_game_dir with the selected palette. The viewer is
 ## hidden until the game quits.
 func start_game():
-	if game_layer or (resources != null and resources.engine != "agi"):
+	if game_layer or resources == null:
+		return
+	if resources.engine == "sci":
+		start_sci_game()
 		return
 	game_layer = CanvasLayer.new()
 	game_layer.layer = 10
@@ -232,6 +319,25 @@ func start_game():
 		game.use_enhanced_palette = $Renderer.use_enhanced_palette
 		# The renderer's current resolution (also when auto scaling picked it)
 		game.hires_scale = $Renderer.scaler if $Renderer.smooth_curves else 1
+		$Renderer.hide()
+		$Renderer.set_process_input(false)
+	game.game_exited.connect(_on_game_exited)
+	game_layer.add_child(game)
+	ui_layer.hide()
+
+## Run an SCI0 game (sci/SCIGame.gd); Shift+Esc returns to the browser
+func start_sci_game():
+	game_layer = CanvasLayer.new()
+	game_layer.layer = 10
+	add_child(game_layer)
+	var game = SCIGame.new()
+	game.game_dir = current_game_dir
+	game.sound_device = sci_sound_device()
+	game.hires_text = hires_text
+	game.replace_pictures = replace_images
+	game.replace_views = replace_images
+	if has_node("Renderer"):
+		game.use_enhanced_palette = $Renderer.use_enhanced_palette
 		$Renderer.hide()
 		$Renderer.set_process_input(false)
 	game.game_exited.connect(_on_game_exited)
@@ -285,8 +391,8 @@ func try_load_images():
 	if dither_opt:
 		dither_opt.get_parent().visible = sci
 	if start_btn:
-		start_btn.disabled = sci
-		start_btn.tooltip_text = "Running SCI games isn't supported yet, only browsing them" if sci else "Run the game with these settings"
+		start_btn.disabled = false
+		start_btn.tooltip_text = "Run the game (SCI support is in progress; Shift+Esc returns here)" if sci else "Run the game with these settings"
 	if not (sci or AGIResources.is_game_dir(current_game_dir)) or not resources.open(current_game_dir):
 		printerr("No AGI or SCI game found in: %s" % current_game_dir)
 		picture_label.hide()
@@ -300,6 +406,7 @@ func try_load_images():
 		if resources.has_view(i):
 			view_ids.append(i)
 	print("Loaded %d pictures, %d views" % [image_list.size(), view_ids.size()])
+	_update_sound_options(sci and SCISound.has_adlib(resources))
 
 	if image_list.size() > 0:
 		show_image_by_index(0)
@@ -307,6 +414,29 @@ func try_load_images():
 		printerr("No images found!")
 	if browse_views:
 		show_view_by_index(0)
+
+## The Game sound choices: AdLib and Sound Blaster only for SCI games that have
+## AdLib instruments. The choice is kept; where it isn't offered, Tandy is shown.
+func _update_sound_options(adlib: bool) -> void:
+	if sound_opt == null:
+		return
+	sound_opt.clear()
+	sound_opt.add_item("PC speaker", 0)
+	sound_opt.add_item("Tandy 3-voice", 1)
+	if adlib:
+		sound_opt.add_item("AdLib", 2)
+		sound_opt.add_item("Sound Blaster", 3)
+	var shown = sound_choice if adlib or sound_choice < 2 else 1
+	sound_opt.select(sound_opt.get_item_index(shown))
+
+## The SCI sound device for the current choice
+func sci_sound_device() -> SCISound.Mode:
+	var adlib = resources != null and resources.engine == "sci" and SCISound.has_adlib(resources)
+	match sound_choice:
+		0: return SCISound.Mode.PC_SPEAKER
+		2: return SCISound.Mode.ADLIB if adlib else SCISound.Mode.PCJR
+		3: return SCISound.Mode.SOUND_BLASTER if adlib else SCISound.Mode.PCJR
+	return SCISound.Mode.PCJR
 
 func show_image_by_index(idx: int):
 	if idx < 0 or idx >= image_list.size():

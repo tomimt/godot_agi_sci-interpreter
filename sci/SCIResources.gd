@@ -14,6 +14,15 @@ extends AGIResources
 
 const TYPE_VIEW = 0
 const TYPE_PIC = 1
+const TYPE_SCRIPT = 2
+const TYPE_TEXT = 3
+const TYPE_SOUND = 4
+const TYPE_VOCAB = 6
+const TYPE_FONT = 7
+const TYPE_CURSOR = 8
+const TYPE_PATCH = 9
+
+var _text_cache := {} # text resource number -> Array of PackedByteArray
 
 var _map := {} # type -> {number: Vector2i(volume, offset)}
 var _vol_names := {} # volume number -> file name
@@ -29,6 +38,7 @@ func open(dir: String) -> bool:
 	_hr_images = {}
 	_hr_views = {}
 	_view_cache = {}
+	_text_cache = {}
 	_map = {}
 	_vol_names = {}
 	var da = DirAccess.open(dir)
@@ -254,6 +264,48 @@ static func huffman(src: PackedByteArray, out_len: int) -> PackedByteArray:
 		if c == terminator:
 			break
 		out.append(c & 0xFF)
+	return out
+
+func has_resource(type: int, nr: int) -> bool:
+	return _map.get(type, {}).has(nr)
+
+## Names from a vocab resource in the selector/kernel name layout (997, 999): u16
+## count, u16 offsets, each string a u16 length and its characters. 997's count
+## is one short (ScummVM Kernel::loadSelectorNames), so one more entry is read
+## when it's valid.
+func vocab_names(nr: int) -> PackedStringArray:
+	var out := PackedStringArray()
+	var d = read_sci(TYPE_VOCAB, nr)
+	if d.size() < 2:
+		return out
+	var count = d.decode_u16(0) + 1
+	for i in count:
+		var op = 2 + i * 2
+		if op + 2 > d.size():
+			break
+		var off = d.decode_u16(op)
+		if off + 2 > d.size():
+			break
+		var n = d.decode_u16(off)
+		if off + 2 + n > d.size() or n > 64:
+			break
+		out.append(d.slice(off + 2, off + 2 + n).get_string_from_ascii())
+	return out
+
+## A text resource's strings (raw bytes, without the terminating zero)
+func text_strings(nr: int) -> Array:
+	if _text_cache.has(nr):
+		return _text_cache[nr]
+	var out = []
+	var d = read_sci(TYPE_TEXT, nr)
+	var start = 0
+	for i in d.size():
+		if d[i] == 0:
+			out.append(d.slice(start, i))
+			start = i + 1
+	if start < d.size():
+		out.append(d.slice(start))
+	_text_cache[nr] = out
 	return out
 
 func has_picture(nr: int) -> bool:

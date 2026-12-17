@@ -1,6 +1,6 @@
 # Replacement graphics
 
-You can replace an AGI game's room pictures and sprites with your own images, at any resolution. The game still plays exactly as before. It keeps using the original graphics for everything the game logic sees: where characters can walk, what they stand behind, and when they count as hidden. Your images only change what is drawn on screen.
+You can replace an AGI or SCI0 game's room pictures and sprites with your own images, at any resolution. The game still plays exactly as before. It keeps using the original graphics for everything the game logic sees: where characters can walk, what they stand behind, and when they count as hidden. Your images only change what is drawn on screen.
 
 ## Quick start
 
@@ -21,7 +21,7 @@ Room pictures are often numbered like the rooms, but not always, so check in the
 
 ## Pictures
 
-A replacement picture covers the whole game area, the original 160×168 picture, stretched to fit. For an SCI game (Space Quest 3 and others) the picture is 320×190 with square pixels, so an image at a multiple of that size (for example 1280×760) fits it exactly. SCI replacements are shown in the browser only, since SCI games can't be started.
+A replacement picture covers the whole game area, the original 160×168 picture, stretched to fit. For an SCI game (Space Quest 3 and others) the picture is 320×190 with square pixels, so an image at a multiple of that size (for example 1280×760) fits it exactly. The proportions in the table below are for AGI games.
 
 **Size.** Any resolution works, but keep one of these proportions:
 
@@ -45,6 +45,8 @@ Any other proportion is stretched to fit and gives a warning in Godot's Output p
 - Without an image for the second picture, its pixels keep the original art (smoothed at 2x/4x).
 
 If a room has several overlays, only the image of the last one that has an image is used. In the browser, each picture shows its own image on its own.
+
+In an SCI game, the parts a second picture adds always keep their original art; its own image isn't used. Scenery an SCI game stamps onto the background (`AddToPic`) is a view, so a replacement for that view is used there too.
 
 **Getting a template.** In picture mode, F12 saves only the picture area, without the toolbar or labels, at the size it has in the window. For a sharper template, first pick "4x Scaler" and make the window large.
 
@@ -73,7 +75,7 @@ The template:
 Scale the template up and paint over it. Keep the layout: the same number of rows and columns in the same places. The emulator scales your sheet back to the template's size to find each frame, so the scale itself is free. These work:
 
 - **The same scale in both directions.** For example 8× the template: 288×1024 for a 36×128 template.
-- **Twice that scale horizontally.** This matches how sprites look on screen, where AGI pixels are twice as wide as tall. For example 16× wide and 8× tall.
+- **Twice that scale horizontally.** This matches how sprites look on screen, where AGI pixels are twice as wide as tall. For example 16× wide and 8× tall. (AGI only: SCI pixels are square, so use the same scale both ways.)
 
 Anything else is stretched and gives a warning in the Output panel.
 
