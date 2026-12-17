@@ -17,6 +17,8 @@ var view_index := 0
 var view_browser: AGIViewBrowser
 var mode_opt: OptionButton
 var mask_opt: OptionButton
+var start_btn: Button
+var dither_opt: OptionButton # SCI: "Dithered" / "Mixed colors"
 const SCREENSHOT_DIR = "user://screenshots"
 
 func _ready():
@@ -66,8 +68,9 @@ func setup_ui():
 	mask_opt = OptionButton.new()
 	mask_opt.add_item("Picture")
 	mask_opt.add_item("Priority mask")
-	mask_opt.tooltip_text = "Show the picture, or its priority screen: bands 4-15 say what is in front, colors 0-3 are control lines (black blocks, blue water, green and cyan triggers). P toggles."
-	mask_opt.item_selected.connect(func(idx): set_show_mask(idx == 1))
+	mask_opt.add_item("Control mask")
+	mask_opt.tooltip_text = "Show the picture or one of its masks. Priority: what is in front of what (AGI: colors 0-3 are control lines). Control: where the game reacts (AGI: black blocks, blue water, green and cyan triggers). P cycles."
+	mask_opt.item_selected.connect(func(idx): set_mask(idx))
 	_add_labeled(bar, "Show:", mask_opt)
 
 	var scale_opt = OptionButton.new()
@@ -111,6 +114,15 @@ func setup_ui():
 			show_view_by_index(view_index)
 	)
 	_add_labeled(bar, "Palette:", color_opt)
+
+	# SCI only: dithered two-color pixels as a checkerboard or as one mixed color
+	dither_opt = OptionButton.new()
+	dither_opt.add_item("Dithered")
+	dither_opt.add_item("Mixed colors")
+	dither_opt.tooltip_text = "SCI pictures: show dithered colors as the original checkerboard, or blend each pair into one color (C)"
+	dither_opt.item_selected.connect(func(idx): set_mixed_colors(idx == 1))
+	_add_labeled(bar, "Colors:", dither_opt)
+	dither_opt.get_parent().hide()
 
 	var rep_check = CheckBox.new()
 	rep_check.text = "Replacement images"
@@ -162,7 +174,7 @@ func setup_ui():
 	_dark_backdrop(text_check)
 	bar.add_child(text_check)
 
-	var start_btn = Button.new()
+	start_btn = Button.new()
 	start_btn.text = "Start Game"
 	start_btn.tooltip_text = "Run the game with these settings"
 	start_btn.pressed.connect(start_game)
@@ -205,7 +217,7 @@ func _add_labeled(bar: Container, caption: String, control: Control) -> void:
 ## Run the game in current_game_dir with the selected palette. The viewer is
 ## hidden until the game quits.
 func start_game():
-	if game_layer:
+	if game_layer or (resources != null and resources.engine != "agi"):
 		return
 	game_layer = CanvasLayer.new()
 	game_layer.layer = 10
@@ -266,9 +278,17 @@ func delayed_init():
 func try_load_images():
 	# Resources come from AGIResources, which reads both v2 (PICDIR, VOL.n) and
 	# v3 (<prefix>DIR, <prefix>VOL.n, compressed) games
-	resources = AGIResources.new()
-	if not AGIResources.is_game_dir(current_game_dir) or not resources.open(current_game_dir):
-		printerr("No AGI game found in: %s" % current_game_dir)
+	var sci = SCIResources.is_sci_dir(current_game_dir)
+	resources = SCIResources.new() if sci else AGIResources.new()
+	if has_node("Renderer"):
+		$Renderer.engine = "sci" if sci else "agi"
+	if dither_opt:
+		dither_opt.get_parent().visible = sci
+	if start_btn:
+		start_btn.disabled = sci
+		start_btn.tooltip_text = "Running SCI games isn't supported yet, only browsing them" if sci else "Run the game with these settings"
+	if not (sci or AGIResources.is_game_dir(current_game_dir)) or not resources.open(current_game_dir):
+		printerr("No AGI or SCI game found in: %s" % current_game_dir)
 		picture_label.hide()
 		resources = null
 		return
@@ -304,27 +324,38 @@ func show_image_by_index(idx: int):
 	var rep = resources.get_picture_image(img_info.id) if replace_images else null
 	if rep:
 		picture_label.text += "  —  replacement image"
-	if mask_opt and mask_opt.selected == 1:
-		picture_label.text += "  —  priority mask"
+	if mask_opt and mask_opt.selected > 0:
+		picture_label.text += MASK_LABELS[mask_opt.selected]
 	if has_node("Renderer"):
 		$Renderer.replacement_image = rep
 		$Renderer.set_data(img_data)
 	else:
 		printerr("  Renderer node not found!")
 
-## Show the picture's priority mask (priority bands and control lines) instead
-## of the picture.
-func set_show_mask(on: bool):
+const MASK_LABELS = ["", "  —  priority mask", "  —  control mask"]
+
+## Show the picture (0), its priority mask (1) or its control mask (2)
+func set_mask(mode: int):
 	if mask_opt:
-		mask_opt.selected = 1 if on else 0
+		mask_opt.selected = mode
 	if has_node("Renderer"):
-		$Renderer.set_show_priority(on)
+		$Renderer.set_mask(mode)
 	if not browse_views:
-		picture_label.text = picture_label.text.replace("  —  priority mask", "")
-		if on:
-			picture_label.text += "  —  priority mask"
+		for l in MASK_LABELS:
+			if l != "":
+				picture_label.text = picture_label.text.replace(l, "")
+		picture_label.text += MASK_LABELS[mode]
 
 ## Switch the browser between pictures and view sprites
+## SCI pictures: dithered colors as a checkerboard (false) or mixed (true)
+func set_mixed_colors(on: bool):
+	dither_opt.selected = 1 if on else 0
+	if not has_node("Renderer") or $Renderer.sci_mixed_colors == on:
+		return
+	$Renderer.sci_mixed_colors = on
+	if not $Renderer.drawing_commands.is_empty():
+		$Renderer.set_data($Renderer.drawing_commands)
+
 func set_browse_views(on: bool):
 	browse_views = on
 	if mode_opt:
@@ -369,7 +400,7 @@ func save_screenshot():
 	if picture_only:
 		ui_layer.show()
 		var r = $Renderer
-		var size = Vector2(160, 168) * r.scale * r.display_scaler
+		var size = Vector2(r.pic_size()) * r.scale * r.display_scaler
 		var rect = Rect2i(Vector2i(r.global_position.round()), Vector2i(size.round()))
 		rect = rect.intersection(Rect2i(Vector2i.ZERO, img.get_size()))
 		if rect.has_area():
@@ -418,7 +449,10 @@ func _input(event: InputEvent):
 			set_browse_views(not browse_views)
 			get_tree().root.set_input_as_handled()
 		elif event.keycode == KEY_P and not event.echo and not browse_views:
-			set_show_mask(mask_opt.selected == 0)
+			set_mask((mask_opt.selected + 1) % 3)
+			get_tree().root.set_input_as_handled()
+		elif event.keycode == KEY_C and not event.echo and not browse_views and resources and resources.engine == "sci":
+			set_mixed_colors(dither_opt.selected == 0)
 			get_tree().root.set_input_as_handled()
 		elif browse_views and event.keycode in [KEY_RIGHT, KEY_LEFT]:
 			show_view_by_index(view_index + (1 if event.keycode == KEY_RIGHT else -1))

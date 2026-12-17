@@ -7,6 +7,11 @@ extends RefCounted
 const XOR_KEY = "Avis Durgan"
 
 var game_dir := ""
+## "agi", or "sci" for SCIResources
+var engine := "agi"
+## Size of a picture in game pixels, and how wide a pixel is shown (AGI: 2:1)
+var pic_size := Vector2i(160, 168)
+var pixel_aspect := 2.0
 var logic_dir: Array = [] # index -> Vector2i(vol, offset) or null
 var pic_dir: Array = []
 var view_dir: Array = []
@@ -536,8 +541,9 @@ func get_picture_image(nr: int) -> Image:
 			_hr_paths.picture.erase(nr)
 			return null
 		var aspect = float(img.get_width()) / img.get_height()
-		if absf(aspect - 160.0 / 168.0) > 0.02 and absf(aspect - 320.0 / 168.0) > 0.02:
-			push_warning("[AGI] %s is %dx%d; it is stretched over the 160x168 picture area" % [path.get_file(), img.get_width(), img.get_height()])
+		var w = float(pic_size.x)
+		if absf(aspect - w / pic_size.y) > 0.02 and absf(aspect - w * pixel_aspect / pic_size.y) > 0.02:
+			push_warning("[AGI] %s is %dx%d; it is stretched over the %dx%d picture area" % [path.get_file(), img.get_width(), img.get_height(), pic_size.x, pic_size.y])
 		img.convert(Image.FORMAT_RGBA8)
 		_hr_images[nr] = img
 	return _hr_images[nr]

@@ -13,8 +13,14 @@ var use_enhanced_palette: bool = false # New variable for enhanced colors
 var replacement_image: Image = null
 ## Image pixels per AGI pixel as shown: scaler, or more for a replacement image
 var display_scaler := 1
-## Show the priority screen (with control lines) instead of the picture
-var show_priority := false
+## What to show: MASK_PICTURE, MASK_PRIORITY (AGI: with control lines 0-3) or
+## MASK_CONTROL (SCI's control screen; AGI: only the control lines)
+enum { MASK_PICTURE, MASK_PRIORITY, MASK_CONTROL }
+var mask_mode := MASK_PICTURE
+## "agi", or "sci" for SCI0 pictures (sci/SCIPicture.gd), set by Main
+var engine := "agi"
+## SCI: show dithered two-color pixels as one mixed color (set by Main)
+var sci_mixed_colors := false
 
 # AGI original palette
 const AGI_PALETTE = [
@@ -57,6 +63,8 @@ const MASK_FILL = 2
 
 # Priority screen as an image (debug view)
 var priority_image: Image
+# Control screen as an image (SCI's control screen, or AGI's control lines)
+var control_image: Image
 
 # Mouse selection for fill/edge debugging
 var click_log: Array[Dictionary] = []
@@ -94,7 +102,11 @@ func render_image(render_id: int):
 	# Decision: Do we need a native high-res render?
 	# If smoothing is enabled and we are upscaling, render natively in high-res.
 	# This ensures fills match the smooth curves.
-	if smooth_curves and target_scaler > 1:
+	if engine == "sci":
+		# SCI0: exact decode, nearest-neighbour upscale (no smoothing yet)
+		if not _render_sci(render_id, target_scaler):
+			return
+	elif smooth_curves and target_scaler > 1:
 		# High-resolution render with smoothed lines (agi/AGIHiresPicture.gd). It
 		# also produces the exact low-res buffers, used for priority and debugging.
 		scaler = target_scaler
@@ -125,15 +137,18 @@ func render_image(render_id: int):
 			image.resize(WIDTH * target_scaler, HEIGHT * target_scaler, Image.INTERPOLATE_NEAREST)
 			priority_image.resize(WIDTH * target_scaler, HEIGHT * target_scaler, Image.INTERPOLATE_NEAREST)
 			scaler = target_scaler
+	if engine != "sci":
+		control_image = _agi_control_image(scaler)
 	
 	display_scaler = scaler
 	if replacement_image != null:
-		display_scaler = clampi(ceili(replacement_image.get_width() / float(WIDTH)), scaler, 8)
+		var pw = pic_size().x
+		display_scaler = clampi(ceili(replacement_image.get_width() / float(pw)), scaler, 8)
 		if display_scaler != scaler:
 			image = image.duplicate()
-			image.resize(WIDTH * display_scaler, HEIGHT * display_scaler, Image.INTERPOLATE_NEAREST)
+			image.resize(base_size().x * display_scaler, base_size().y * display_scaler, Image.INTERPOLATE_NEAREST)
 		var rep = replacement_image.duplicate()
-		rep.resize(WIDTH * display_scaler, AGI_HEIGHT * display_scaler, Image.INTERPOLATE_LANCZOS)
+		rep.resize(pw * display_scaler, pic_size().y * display_scaler, Image.INTERPOLATE_LANCZOS)
 		if image.get_format() != rep.get_format():
 			rep.convert(image.get_format())
 		image.blit_rect(rep, Rect2i(Vector2i.ZERO, rep.get_size()), Vector2i.ZERO)
@@ -146,10 +161,9 @@ func render_image(render_id: int):
 
 	# To scale correctly, we calculate the scale relative to the BASE resolution.
 	# This is for the Sprite2D node itself, not the internal image scaling.
-	var base_size = Vector2(WIDTH, HEIGHT)
-	
-	var scale_x = window_size.x / base_size.x
-	var scale_y = window_size.y / base_size.y
+	var base = Vector2(base_size())
+	var scale_x = window_size.x / base.x
+	var scale_y = window_size.y / base.y
 
 	# Fill the window by scaling independently on X and Y axes.
 	scale = Vector2(scale_x / display_scaler, scale_y / display_scaler)
@@ -160,22 +174,137 @@ func render_image(render_id: int):
 	var elapsed = Time.get_ticks_msec() - start_time
 	print("[render] Done in %dms" % elapsed)
 
-## The image to show: the picture, or with show_priority the priority screen
-## (priority bands 4-15 and control lines 0-3) at the same size
+## The image to show, by mask_mode: the picture, the priority screen or the
+## control screen, at the picture's size
 func _shown_image() -> Image:
-	if not show_priority or priority_image == null:
+	var pri = priority_image if mask_mode == MASK_PRIORITY else control_image
+	if mask_mode == MASK_PICTURE or pri == null:
 		return image
-	var pri = priority_image
 	if pri.get_size() != image.get_size():
 		pri = pri.duplicate()
 		pri.resize(image.get_width(), image.get_height(), Image.INTERPOLATE_NEAREST)
 	return pri
 
-## Switch between the picture and its priority screen without decoding again
-func set_show_priority(on: bool) -> void:
-	show_priority = on
+## Switch between the picture and its masks without decoding again
+func set_mask(mode: int) -> void:
+	mask_mode = mode
 	if image != null:
 		texture = ImageTexture.create_from_image(_shown_image())
+
+## Picture size in game pixels, and the area it is shown in (the window is
+## filled with the base area; the picture is at its top)
+func pic_size() -> Vector2i:
+	return Vector2i(SCIPicture.SCREEN_W, SCIPicture.PIC_H) if engine == "sci" else Vector2i(WIDTH, AGI_HEIGHT)
+
+func base_size() -> Vector2i:
+	return Vector2i(SCIPicture.SCREEN_W, SCIPicture.SCREEN_H) if engine == "sci" else Vector2i(WIDTH, HEIGHT)
+
+## SCI0 picture: visual, priority and control screens as images at s times the
+## 320x200 base area (the picture in the top 190 rows)
+func _render_sci(render_id: int, s: int) -> bool:
+	var pic = SCIPicture.new()
+	pic.decode(drawing_commands)
+	if render_id != current_render_id:
+		return false
+	var w = SCIPicture.SCREEN_W
+	var rows = SCIPicture.PIC_H
+	var total = SCIPicture.SCREEN_H
+	var buf: PackedByteArray = pic.raw
+	scaler = s
+	if s > 1 and smooth_curves:
+		# Smooth the lines on the undithered color bytes (stored in the red channel),
+		# so dithering or mixing comes last and keeps its low-res pattern
+		var rgb := PackedByteArray()
+		rgb.resize(w * rows * 3)
+		for i in buf.size():
+			rgb[i * 3] = buf[i]
+		var low = Image.create_from_data(w, rows, false, Image.FORMAT_RGB8, rgb)
+		var hi = ADLUpscale.render(low, pic.line_id, w, 0, pic.polylines, s)
+		if render_id != current_render_id:
+			return false
+		var hrgb = hi.get_data()
+		buf = PackedByteArray()
+		buf.resize(hrgb.size() / 3)
+		for i in buf.size():
+			buf[i] = hrgb[i * 3]
+		image = _sci_image(buf, w * s, rows * s, total * s, s)
+	else:
+		image = _sci_image(buf, w, rows, total, 1)
+		if s > 1:
+			image.resize(w * s, total * s, Image.INTERPOLATE_NEAREST)
+	priority_image = _indices_to_image(pic.pri, w, rows, total, true)
+	control_image = _indices_to_image(pic.ctl, w, rows, total, true)
+	if s > 1:
+		for img in [priority_image, control_image]:
+			img.resize(w * s, total * s, Image.INTERPOLATE_NEAREST)
+	return true
+
+## SCI visual screen from undithered color bytes (w x rows, `block` image pixels
+## per picture pixel), as a w x total RGBA image with black rows below. Two-color
+## pixels are dithered in a checkerboard of picture pixels, or with
+## sci_mixed_colors shown as the average of their two colors.
+func _sci_image(buf: PackedByteArray, w: int, rows: int, total: int, block: int) -> Image:
+	var pal := []
+	for i in 16:
+		pal.append(get_agi_color(i))
+	# lut[0]: the even checkerboard color, lut[1]: the odd one, per color byte
+	var luts = [PackedByteArray(), PackedByteArray()]
+	for c in 256:
+		var c1: Color = pal[SCIPicture.color1(c)]
+		var c2: Color = pal[SCIPicture.color2(c)]
+		if sci_mixed_colors:
+			# Mix in linear light, so the average looks as bright as the dither
+			var m = (c1.srgb_to_linear() + c2.srgb_to_linear()) / 2.0
+			c1 = m.linear_to_srgb()
+			c2 = c1
+		luts[0].append_array(PackedByteArray([c1.r8, c1.g8, c1.b8, 255]))
+		luts[1].append_array(PackedByteArray([c2.r8, c2.g8, c2.b8, 255]))
+	var rgba := PackedByteArray()
+	rgba.resize(w * total * 4)
+	var even: PackedByteArray = luts[0]
+	var odd: PackedByteArray = luts[1]
+	for y in rows:
+		var py = y / block
+		var row = y * w
+		for x in w:
+			var o = buf[row + x] * 4
+			var lut = odd if ((x / block) ^ py) & 1 else even
+			var p = (row + x) * 4
+			rgba[p] = lut[o]
+			rgba[p + 1] = lut[o + 1]
+			rgba[p + 2] = lut[o + 2]
+			rgba[p + 3] = 255
+	for p in range(w * rows * 4 + 3, rgba.size(), 4):
+		rgba[p] = 255
+	return Image.create_from_data(w, total, false, Image.FORMAT_RGBA8, rgba)
+
+## An index buffer (w x rows) as a w x total RGBA image, rows below in black
+func _indices_to_image(buf: PackedByteArray, w: int, rows: int, total: int, original_palette: bool) -> Image:
+	var lut := PackedByteArray()
+	for i in range(16):
+		var col: Color = AGI_PALETTE[i] if original_palette else get_agi_color(i)
+		lut.append_array(PackedByteArray([col.r8, col.g8, col.b8, 255]))
+	var rgba := PackedByteArray()
+	rgba.resize(w * total * 4)
+	for y in range(total):
+		for x in range(w):
+			var p = (y * w + x) * 4
+			if y < rows:
+				var o = (buf[y * w + x] & 15) * 4
+				rgba[p] = lut[o]; rgba[p + 1] = lut[o + 1]; rgba[p + 2] = lut[o + 2]
+			rgba[p + 3] = 255
+	return Image.create_from_data(w, total, false, Image.FORMAT_RGBA8, rgba)
+
+## AGI's control lines (priority 0-3) alone, the rest black, at s times 160x200
+func _agi_control_image(s: int) -> Image:
+	var buf := PackedByteArray()
+	buf.resize(pri_buf.size())
+	for i in pri_buf.size():
+		buf[i] = pri_buf[i] if pri_buf[i] < 4 else 0
+	var img = _indices_to_image(buf, WIDTH, AGI_HEIGHT, HEIGHT, true)
+	if s > 1:
+		img.resize(WIDTH * s, HEIGHT * s, Image.INTERPOLATE_NEAREST)
+	return img
 
 func get_agi_color(index: int) -> Color:
 	var palette_to_use = AGI_PALETTE
@@ -270,7 +399,7 @@ func handle_click(local_pos: Vector2):
 	
 	# Determine pixel type
 	var pixel_type = "UNKNOWN"
-	if scaler == 1 and img_x < WIDTH and img_y < HEIGHT:
+	if engine == "agi" and scaler == 1 and img_x < WIDTH and img_y < HEIGHT:
 		var mask_val = pixel_mask[img_y * WIDTH + img_x] if img_y * WIDTH + img_x < pixel_mask.size() else MASK_BG
 		match mask_val:
 			MASK_BG: pixel_type = "BACKGROUND"

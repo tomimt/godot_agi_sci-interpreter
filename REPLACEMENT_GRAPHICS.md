@@ -21,7 +21,7 @@ Room pictures are often numbered like the rooms, but not always, so check in the
 
 ## Pictures
 
-A replacement picture covers the whole game area, the original 160×168 picture, stretched to fit.
+A replacement picture covers the whole game area, the original 160×168 picture, stretched to fit. For an SCI game (Space Quest 3 and others) the picture is 320×190 with square pixels, so an image at a multiple of that size (for example 1280×760) fits it exactly. SCI replacements are shown in the browser only, since SCI games can't be started.
 
 **Size.** Any resolution works, but keep one of these proportions:
 

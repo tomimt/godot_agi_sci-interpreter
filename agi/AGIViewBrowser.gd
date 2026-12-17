@@ -17,6 +17,7 @@ var replaced := false # some cels are drawn from a replacement sheet (hr_views)
 var _loops: Array = [] # per loop: Array of {tex: ImageTexture, w, h}
 var _boxes: Array = [] # per loop: Rect2 where the loop is drawn
 var _scale := 1.0 # screen pixels per AGI pixel row
+var _px_w := 2.0 # width of a game pixel per unit of height (res.pixel_aspect)
 var _time := 0.0
 
 func _init() -> void:
@@ -33,6 +34,7 @@ func show_view(res: AGIResources, nr: int, enhanced_palette: bool, replacements 
 	replaced = false
 	description = ""
 	loop_count = 0
+	_px_w = res.pixel_aspect
 	var view = res.get_view(nr)
 	if view.is_empty():
 		queue_redraw()
@@ -103,7 +105,7 @@ func _flow(s: float, area: Vector2) -> bool:
 	var y = 0.0
 	var row_h = 0.0
 	for cels in _loops:
-		var box = _loop_size(cels) * Vector2(2 * s, s) # AGI pixels are 2:1 wide
+		var box = _loop_size(cels) * Vector2(_px_w * s, s) # AGI pixels are 2:1 wide, SCI 1:1
 		var w = maxf(box.x, 70.0)
 		if x > 0.0 and x + w > area.x:
 			x = 0.0
@@ -134,7 +136,7 @@ func _draw() -> void:
 		if not cels.is_empty():
 			var n = frame % cels.size()
 			var cel = cels[n]
-			var cel_size = Vector2(cel.w * 2 * _scale, cel.h * _scale)
+			var cel_size = Vector2(cel.w * _px_w * _scale, cel.h * _scale)
 			# Bottom-left anchor, like the interpreter places cels
 			var pos = Vector2(box.position.x, box.end.y - cel_size.y)
 			draw_texture_rect(cel.tex, Rect2(pos, cel_size), false)
