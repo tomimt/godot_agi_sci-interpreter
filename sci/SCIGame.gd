@@ -13,16 +13,24 @@ const RendererScript = preload("res://AGIPictureRenderer.gd")
 
 ## Pixels of 16 or more are bare picture pixels (SCIGfx.TAG_PIC): with a
 ## replacement image (use_rep) they take its color, the image covering the
-## picture area (rows 10-199)
+## picture area (rows 10-199), unless an overlay drew them (mix_tex green); with
+## mixed colors (use_mix) the mixed color of their pair (mix_tex red, an index
+## into mix_pal)
 const PALETTE_SHADER = """
 shader_type canvas_item;
 uniform vec4 palette[16];
 uniform sampler2D rep_tex : filter_linear;
 uniform bool use_rep = false;
+uniform sampler2D mix_tex : filter_nearest;
+uniform sampler2D mix_pal : filter_nearest;
+uniform bool use_mix = false;
 void fragment() {
 	int i = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
-	if (i >= 16 && use_rep) {
+	vec2 m = use_mix ? texture(mix_tex, UV).rg : vec2(0.0);
+	if (i >= 16 && use_rep && m.g < 0.5) {
 		COLOR = vec4(texture(rep_tex, vec2(UV.x, (UV.y - 0.05) / 0.95)).rgb, 1.0);
+	} else if (i >= 16 && use_mix) {
+		COLOR = texelFetch(mix_pal, ivec2(int(m.r * 255.0 + 0.5), 0), 0);
 	} else {
 		COLOR = palette[i & 15];
 	}
@@ -106,6 +114,7 @@ var sound_device := SCISound.Mode.PCJR # PC speaker, PCjr/Tandy, AdLib or Sound 
 var hires_text := false
 var replace_pictures := false
 var replace_views := false
+var mixed_colors := false # dithered picture colors shown as one mixed color
 
 var res: SCIResources
 var vm: SCIVM
@@ -127,6 +136,7 @@ var _sprite_shader: Shader
 var _sprite_textures := {} # Image instance id -> ImageTexture
 var _text_overlay: TextOverlay
 var _text_mask: ImageTexture
+var _mix_tex: ImageTexture
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -156,6 +166,18 @@ func _ready() -> void:
 	mat.set_shader_parameter("palette", colors)
 	_texture_rect.material = mat
 	_material = mat
+	if mixed_colors:
+		# Every color pair (SCIPicture.raw byte) averaged in linear light, as
+		# the browser does
+		var lut := PackedByteArray()
+		for c in 256:
+			var c1: Color = colors[SCIPicture.color1(c)]
+			var c2: Color = colors[SCIPicture.color2(c)]
+			var m = ((c1.srgb_to_linear() + c2.srgb_to_linear()) / 2.0).linear_to_srgb()
+			lut.append_array(PackedByteArray([m.r8, m.g8, m.b8, 255]))
+		var pal_img = Image.create_from_data(256, 1, false, Image.FORMAT_RGBA8, lut)
+		mat.set_shader_parameter("mix_pal", ImageTexture.create_from_image(pal_img))
+		mat.set_shader_parameter("use_mix", true)
 	_sprite_layer = Control.new()
 	_sprite_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	# In screen pixels, scaled to the shown screen in _process()
@@ -195,7 +217,8 @@ func _ready() -> void:
 	gfx.hires_text = hires_text
 	gfx.replace_pictures = replace_pictures
 	gfx.replace_views = replace_views
-	gfx.tracking = hires_text or replace_pictures or replace_views
+	gfx.mixed_colors = mixed_colors
+	gfx.tracking = hires_text or replace_pictures or replace_views or mixed_colors
 	_setup_audio()
 	_thread = Thread.new()
 	_thread.start(_run)
@@ -264,6 +287,9 @@ func _process(_delta: float) -> void:
 		var mask := PackedByteArray()
 		if _text_overlay:
 			mask = gfx.text_mask.duplicate()
+		var mixd := PackedByteArray()
+		if mixed_colors:
+			mixd = gfx.display_mix.duplicate()
 		if gfx.tracking:
 			data = gfx.out.duplicate()
 			if not cels.is_empty():
@@ -278,6 +304,13 @@ func _process(_delta: float) -> void:
 			_texture_rect.texture = _texture
 		else:
 			_texture.update(img)
+		if mixed_colors:
+			var mimg = Image.create_from_data(SCIGfx.W, SCIGfx.H, false, Image.FORMAT_RG8, mixd)
+			if _mix_tex == null:
+				_mix_tex = ImageTexture.create_from_image(mimg)
+				_material.set_shader_parameter("mix_tex", _mix_tex)
+			else:
+				_mix_tex.update(mimg)
 		if replace_pictures:
 			_update_replacement(pic_nr)
 		if replace_views:

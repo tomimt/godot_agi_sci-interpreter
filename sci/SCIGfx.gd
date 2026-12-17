@@ -52,7 +52,7 @@ var pic_number := -1
 ## Replacement images and hi-res text (set by the host before the game starts).
 ## The high nibble of a vis/display byte then tags the pixel (the low nibble is
 ## its color): TAG_PIC a bare picture pixel of a picture with a replacement
-## image, TAG_TEXT a glyph pixel of a character drawn in hi-res, TAG_TEXT_BG
+## image (or of any picture with mixed_colors), TAG_TEXT a glyph pixel of a character drawn in hi-res, TAG_TEXT_BG
 ## the rest of its cell, TAG_CEL a pixel a replaced cel covers. Any plain write
 ## clears the tag. For the last three, obj holds id << 5 | what is under the
 ## pixel (a color, plus 16 if that is a replaced picture pixel).
@@ -65,7 +65,13 @@ const TAG_TEXT_BG = 0x40
 var replace_pictures := false
 var replace_views := false
 var hires_text := false
-var tracking := false # any of the three: _show_screen keeps `out` and the shown lists
+## Dithered picture colors shown mixed: bare picture pixels are tagged TAG_PIC
+## and `mix` holds, per pixel, the picture's undithered color pair (as
+## SCIPicture.raw) and 1 if an overlay drew the pixel over a replaced picture
+var mixed_colors := false
+var tracking := false # any of the four: _show_screen keeps `out` and the shown lists
+var mix := PackedByteArray() # W x H x 2, see mixed_colors
+var display_mix := PackedByteArray() # mix as on display
 var obj := PackedInt32Array()
 var display_obj := PackedInt32Array()
 ## What the host shows when tracking: a color, or 16 | color for a pixel of the
@@ -120,6 +126,8 @@ func _init(machine: SCIVM) -> void:
 	display_obj.resize(W * H)
 	out.resize(W * H)
 	text_mask.resize(W * H)
+	mix.resize(W * H * 2)
+	display_mix.resize(W * H * 2)
 	wmgr_port = _new_port(1, 10, 0, [0, 0, W, H - 10])
 	pic_port = _new_port(2, 10, 0, [0, 0, W, H - 10])
 	menu_port = _new_port(0xFFFF, 0, 0, [0, 0, W, H])
@@ -275,6 +283,9 @@ func _show_tracked(s: Array) -> void:
 						_ink.erase(id)
 			display[o] = nv
 			display_obj[o] = obj[o]
+			if mixed_colors:
+				display_mix[o * 2] = mix[o * 2]
+				display_mix[o * 2 + 1] = mix[o * 2 + 1]
 			if nv >= TAG_TEXT:
 				var id = obj[o] >> 5
 				_counts[id] = _counts.get(id, 0) + 1
@@ -400,13 +411,15 @@ func bits_save(r: Array, mask: int) -> int:
 	var s = _to_screen(r)
 	if _empty(s):
 		return 0
-	var d = {"r": s, "mask": mask, "v": PackedByteArray(), "p": PackedByteArray(), "c": PackedByteArray(), "o": PackedInt32Array()}
+	var d = {"r": s, "mask": mask, "v": PackedByteArray(), "p": PackedByteArray(), "c": PackedByteArray(), "o": PackedInt32Array(), "m": PackedByteArray()}
 	for y in range(s[1], s[3]):
 		var a = y * W + s[0]
 		var b = y * W + s[2]
 		d.v.append_array(vis.slice(a, b))
 		if tracking:
 			d.o.append_array(obj.slice(a, b))
+		if mixed_colors:
+			d.m.append_array(mix.slice(a * 2, b * 2))
 		d.p.append_array(pri.slice(a, b))
 		d.c.append_array(ctl.slice(a, b))
 	var h = _next_bits
@@ -431,6 +444,9 @@ func bits_restore(h: int) -> void:
 				vis[o] = d.v[i]
 				if i < d.o.size():
 					obj[o] = d.o[i]
+				if i * 2 < d.m.size():
+					mix[o * 2] = d.m[i * 2]
+					mix[o * 2 + 1] = d.m[i * 2 + 1]
 			if d.mask & MASK_PRIORITY:
 				pri[o] = d.p[i]
 			if d.mask & MASK_CONTROL:
@@ -540,6 +556,11 @@ func draw_cel(nr: int, loop: int, cel: int, r: Array, priority: int) -> void:
 	if not rep.is_empty():
 		_draw_replaced_cel(c, rep, s, ox, oy, priority, only_vis)
 		return
+	if mixed_colors:
+		var pairs := _cel_pairs(c)
+		if not pairs.is_empty():
+			_draw_mixed_cel(c, pairs, s, ox, oy, priority, only_vis)
+			return
 	for y in range(s[1], s[3]):
 		var row = (y - oy) * w - ox
 		var o = y * W
@@ -552,6 +573,126 @@ func draw_cel(nr: int, loop: int, cel: int, r: Array, priority: int) -> void:
 			elif priority >= pri[o + x]:
 				vis[o + x] = col
 				pri[o + x] = priority
+
+## draw_cel for a cel with dithered pixels, with mixed_colors: those pixels
+## are tagged TAG_PIC, with their color pair in mix (flagged, so a replacement
+## picture doesn't show there)
+func _draw_mixed_cel(c: Dictionary, pairs: PackedByteArray, s: Array, ox: int, oy: int, priority: int, only_vis: bool) -> void:
+	var pix: PackedByteArray = c.pix
+	var key = c.key
+	var w = c.w
+	for y in range(s[1], s[3]):
+		var row = (y - oy) * w - ox
+		var o = y * W
+		for x in range(s[0], s[2]):
+			var col = pix[row + x]
+			if col == key:
+				continue
+			if not only_vis:
+				if priority < pri[o + x]:
+					continue
+				pri[o + x] = priority
+			var pair = pairs[row + x]
+			if pair & 0xF0:
+				vis[o + x] = TAG_PIC | col
+				mix[(o + x) * 2] = pair
+				mix[(o + x) * 2 + 1] = 1
+			else:
+				vis[o + x] = col
+
+## Color pairs of a cel's dithered pixels (as SCIPicture.raw bytes, one per cel
+## pixel; a plain color elsewhere), or empty if it has none. A pixel is taken
+## as dithered when its opaque neighbours (at least two) all differ from it, at
+## least two of them agree, and at least two diagonal neighbours repeat its
+## color, as SCIPicture._fix_layered_dither() tests. Cached in the cel.
+func _cel_pairs(c: Dictionary) -> PackedByteArray:
+	if c.has("mix_pairs"):
+		return c.mix_pairs
+	var pix: PackedByteArray = c.pix
+	var key = c.key
+	var w: int = c.w
+	var h: int = c.h
+	var out := PackedByteArray()
+	out.resize(w * h)
+	var any = false
+	var counts := PackedInt32Array()
+	counts.resize(16)
+	for y in h:
+		for x in w:
+			var o = y * w + x
+			if o >= pix.size():
+				break
+			var a = pix[o]
+			out[o] = a & 0x0F
+			if a == key:
+				continue
+			counts.fill(0)
+			var n = 0
+			var dithered = true
+			for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
+				var nx = x + d.x
+				var ny = y + d.y
+				if nx < 0 or ny < 0 or nx >= w or ny >= h:
+					continue
+				var b = pix[ny * w + nx]
+				if b == key:
+					continue
+				if b == a:
+					dithered = false
+					break
+				counts[b & 0x0F] += 1
+				n += 1
+			if not dithered or n < 2:
+				continue
+			var best = -1
+			for i in 16:
+				if counts[i] >= 2 and (best < 0 or counts[i] > counts[best]):
+					best = i
+			if best < 0:
+				continue
+			var diag = 0
+			for d in [Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
+				var nx = x + d.x
+				var ny = y + d.y
+				if nx >= 0 and ny >= 0 and nx < w and ny < h and pix[ny * w + nx] == a:
+					diag += 1
+			if diag < 2:
+				continue
+			out[o] = (a & 0x0F) | (((a ^ best) & 0x0F) << 4)
+			any = true
+	if any:
+		# Edges of a dithered area: a pixel next to at least two dithered
+		# pixels whose pair holds its color joins that pair
+		var first := out.duplicate()
+		for y in h:
+			for x in w:
+				var o = y * w + x
+				if o >= pix.size():
+					break
+				var a = pix[o]
+				if a == key or first[o] & 0xF0:
+					continue
+				var other = -1
+				var n = 0
+				for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
+					var nx = x + d.x
+					var ny = y + d.y
+					if nx < 0 or ny < 0 or nx >= w or ny >= h:
+						continue
+					var q = first[ny * w + nx]
+					if not q & 0xF0:
+						continue
+					var c1 = SCIPicture.color1(q)
+					var c2 = SCIPicture.color2(q)
+					var b = c2 if c1 == a else (c1 if c2 == a else -1)
+					if b < 0 or (other >= 0 and b != other):
+						continue
+					other = b
+					n += 1
+				if n >= 2:
+					out[o] = (a & 0x0F) | (((a ^ other) & 0x0F) << 4)
+	c["mix_pairs"] = out if any else PackedByteArray()
+	return c.mix_pairs
 
 ## The replacement image of a cel ({img, cover}), or {}
 func _cel_replacement(nr: int, loop: int, cel: int) -> Dictionary:
@@ -615,6 +756,8 @@ func draw_picture(nr: int, clear: bool, palette_no: int) -> void:
 		for i in W * H:
 			vis[i] &= 0x0F
 	pic.draw_on(data, vis, pri, ctl, clear, palette_no)
+	if mixed_colors:
+		pic.fix_layered_dither()
 	vis = pic.screen_vis()
 	pri = pic.screen_pri()
 	ctl = pic.screen_ctl()
@@ -626,16 +769,26 @@ func draw_picture(nr: int, clear: bool, palette_no: int) -> void:
 		# above the picture come back as they were
 		for i in PORT_TOP * W:
 			vis[i] = before[i]
-		var tag = replace_pictures and res.has_picture_image(nr)
+		var tag = mixed_colors or (replace_pictures and res.has_picture_image(nr))
+		var top = PORT_TOP * W
 		if clear:
 			if tag:
-				for i in range(PORT_TOP * W, W * H):
+				for i in range(top, W * H):
 					vis[i] |= TAG_PIC
+			if mixed_colors:
+				for i in range(top, W * H):
+					mix[i * 2] = pic.raw[i - top]
+					mix[i * 2 + 1] = 0
 		else:
-			# An overlay: the pixels it changed show its original art
-			for i in range(PORT_TOP * W, W * H):
+			# An overlay: the pixels it changed show its original art (mixed
+			# with mixed_colors, and marked so a replacement image stays off them)
+			for i in range(top, W * H):
 				if vis[i] == before[i] & 0x0F:
 					vis[i] = before[i]
+				elif mixed_colors:
+					vis[i] |= TAG_PIC
+					mix[i * 2] = pic.raw[i - top]
+					mix[i * 2 + 1] = 1
 
 ## Old SCI0 games pass DrawPic an "add to picture" flag, later ones a "clear"
 ## flag (ScummVM GameFeatures::detectGfxFunctionsType): Rm's overlay method

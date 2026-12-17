@@ -149,6 +149,12 @@ func draw_on(data: PackedByteArray, v: PackedByteArray, p: PackedByteArray, c: P
 	_dither()
 	return ok
 
+## After draw_on: rewrite raw as decode() does (_fix_layered_dither), for the
+## game's mixed colors
+func fix_layered_dither() -> void:
+	vis = _v.slice(PORT_TOP * SCREEN_W)
+	_fix_layered_dither()
+
 func screen_vis() -> PackedByteArray:
 	return _v
 

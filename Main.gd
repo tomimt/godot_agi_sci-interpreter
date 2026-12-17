@@ -338,6 +338,7 @@ func start_sci_game():
 	game.replace_views = replace_images
 	if has_node("Renderer"):
 		game.use_enhanced_palette = $Renderer.use_enhanced_palette
+		game.mixed_colors = $Renderer.sci_mixed_colors
 		$Renderer.hide()
 		$Renderer.set_process_input(false)
 	game.game_exited.connect(_on_game_exited)
