@@ -377,6 +377,9 @@ func kGetEvent(a: Array) -> int:
 	var my = mouse_y
 	var mods = modifiers
 	event_mutex.unlock()
+	# A new event ends the last parsed one: Said no longer matches it (ScummVM
+	# kGetEvent). Without this, any key after a typed command ran it again.
+	parser.parser_event = 0
 	if ev != null:
 		mx = ev.x
 		my = ev.y

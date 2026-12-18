@@ -8,8 +8,12 @@ var file_dialog: FileDialog
 var ui_layer: CanvasLayer
 var game_layer: CanvasLayer # holds the running AGIGame, if any
 var sound_mode := AGISound.Mode.TANDY # sound for the game: PC speaker or Tandy
-var sound_choice := 1 # Game sound dropdown: 0 PC speaker, 1 Tandy, 2 AdLib, 3 Sound Blaster (SCI only)
+var sound_choice := 1 # Game sound dropdown: 0 PC speaker, 1 Tandy, 2 AdLib, 3 Sound Blaster, 4 General MIDI (SCI only)
 var sound_opt: OptionButton
+var soundfont_path := "" # SoundFont (.sf2) for General MIDI, kept in SETTINGS_FILE
+var soundfont_btn: Button
+var soundfont_dialog: FileDialog
+const SETTINGS_FILE = "user://settings.cfg"
 var hires_text := false # game text drawn with a scalable font
 var replace_images := false # pictures and views from hr_views/picture_<nr>.*, view_<nr>.* when present
 var picture_label: Label # shows which picture the browser is on
@@ -164,12 +168,41 @@ func setup_ui():
 
 	# Settings that only apply when the game runs
 	sound_opt = OptionButton.new()
-	sound_opt.tooltip_text = "Game sound: PC speaker (one voice), Tandy (three voices), and for SCI games with AdLib music AdLib (nine FM voices) or Sound Blaster (AdLib plus digitized sound effects)"
+	sound_opt.tooltip_text = "Game sound: PC speaker (one voice), Tandy (three voices), and for SCI games with AdLib music AdLib (nine FM voices) or Sound Blaster (AdLib plus digitized sound effects), or General MIDI played on a SoundFont (.sf2) you choose"
 	sound_opt.item_selected.connect(func(idx):
 		sound_choice = sound_opt.get_item_id(idx)
 		sound_mode = AGISound.Mode.PC_SPEAKER if sound_choice == 0 else AGISound.Mode.TANDY
+		soundfont_btn.visible = sound_choice == 4
+		if sound_choice == 4 and not FileAccess.file_exists(soundfont_path):
+			soundfont_dialog.popup_centered()
 	)
 	_add_labeled(bar, "Game sound:", sound_opt)
+	# General MIDI plays on a SoundFont the user picks once
+	soundfont_btn = Button.new()
+	soundfont_btn.text = "SoundFont..."
+	soundfont_btn.hide()
+	soundfont_btn.pressed.connect(func(): soundfont_dialog.popup_centered())
+	bar.add_child(soundfont_btn)
+	soundfont_dialog = FileDialog.new()
+	soundfont_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	soundfont_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	soundfont_dialog.filters = PackedStringArray(["*.sf2 ; SoundFont"])
+	soundfont_dialog.title = "Select a General MIDI SoundFont"
+	soundfont_dialog.size = Vector2(600, 500)
+	soundfont_dialog.file_selected.connect(func(path):
+		soundfont_path = path
+		_save_settings()
+		_update_soundfont_button()
+	)
+	soundfont_dialog.canceled.connect(func():
+		# No SoundFont: back to Tandy
+		if sound_choice == 4 and not FileAccess.file_exists(soundfont_path):
+			sound_choice = 1
+			soundfont_btn.hide()
+			sound_opt.select(sound_opt.get_item_index(1))
+	)
+	canvas.add_child(soundfont_dialog)
+	_load_settings()
 	_update_sound_options(false)
 
 	var text_check = CheckBox.new()
@@ -333,6 +366,7 @@ func start_sci_game():
 	var game = SCIGame.new()
 	game.game_dir = current_game_dir
 	game.sound_device = sci_sound_device()
+	SCISound.soundfont_path = soundfont_path
 	game.hires_text = hires_text
 	game.replace_pictures = replace_images
 	game.replace_views = replace_images
@@ -407,7 +441,7 @@ func try_load_images():
 		if resources.has_view(i):
 			view_ids.append(i)
 	print("Loaded %d pictures, %d views" % [image_list.size(), view_ids.size()])
-	_update_sound_options(sci and SCISound.has_adlib(resources))
+	_update_sound_options(sci and SCISound.has_adlib(resources), sci and SCISound.has_midi(resources))
 
 	if image_list.size() > 0:
 		show_image_by_index(0)
@@ -417,8 +451,9 @@ func try_load_images():
 		show_view_by_index(0)
 
 ## The Game sound choices: AdLib and Sound Blaster only for SCI games that have
-## AdLib instruments. The choice is kept; where it isn't offered, Tandy is shown.
-func _update_sound_options(adlib: bool) -> void:
+## AdLib instruments, General MIDI for SCI games with MT-32 or GM instrument
+## data. The choice is kept; where it isn't offered, Tandy is shown.
+func _update_sound_options(adlib: bool, midi := false) -> void:
 	if sound_opt == null:
 		return
 	sound_opt.clear()
@@ -427,8 +462,29 @@ func _update_sound_options(adlib: bool) -> void:
 	if adlib:
 		sound_opt.add_item("AdLib", 2)
 		sound_opt.add_item("Sound Blaster", 3)
-	var shown = sound_choice if adlib or sound_choice < 2 else 1
+	if midi:
+		sound_opt.add_item("General MIDI", 4)
+	var offered = sound_choice < 2 or (adlib and sound_choice < 4) or (midi and sound_choice == 4)
+	var shown = sound_choice if offered else 1
 	sound_opt.select(sound_opt.get_item_index(shown))
+	soundfont_btn.visible = shown == 4
+
+func _load_settings() -> void:
+	var cfg = ConfigFile.new()
+	if cfg.load(SETTINGS_FILE) == OK:
+		soundfont_path = cfg.get_value("sound", "soundfont", "")
+	_update_soundfont_button()
+
+func _save_settings() -> void:
+	var cfg = ConfigFile.new()
+	cfg.load(SETTINGS_FILE)
+	cfg.set_value("sound", "soundfont", soundfont_path)
+	if cfg.save(SETTINGS_FILE) != OK:
+		printerr("Could not save settings to %s" % SETTINGS_FILE)
+
+func _update_soundfont_button() -> void:
+	if soundfont_btn:
+		soundfont_btn.tooltip_text = "SoundFont for General MIDI: %s" % (soundfont_path if soundfont_path != "" else "none chosen")
 
 ## The SCI sound device for the current choice
 func sci_sound_device() -> SCISound.Mode:
@@ -437,6 +493,10 @@ func sci_sound_device() -> SCISound.Mode:
 		0: return SCISound.Mode.PC_SPEAKER
 		2: return SCISound.Mode.ADLIB if adlib else SCISound.Mode.PCJR
 		3: return SCISound.Mode.SOUND_BLASTER if adlib else SCISound.Mode.PCJR
+		4:
+			var midi = resources != null and resources.engine == "sci" and SCISound.has_midi(resources)
+			if midi and FileAccess.file_exists(soundfont_path):
+				return SCISound.Mode.MIDI
 	return SCISound.Mode.PCJR
 
 func show_image_by_index(idx: int):

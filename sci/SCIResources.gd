@@ -381,4 +381,8 @@ func _decode_sci_cel(data: PackedByteArray, off: int, mirrored: bool) -> Diction
 				var a = pix[row + x]
 				pix[row + x] = pix[row + w - 1 - x]
 				pix[row + w - 1 - x] = a
-	return {"w": w, "h": h, "key": key, "pix": pix, "dx": (data[off + 4] ^ 0x80) - 0x80, "dy": data[off + 5]}
+	# A mirrored cel's x shift is mirrored too (ScummVM GfxView::initData)
+	var dx = (data[off + 4] ^ 0x80) - 0x80
+	if mirrored:
+		dx = -dx
+	return {"w": w, "h": h, "key": key, "pix": pix, "dx": dx, "dy": data[off + 5]}

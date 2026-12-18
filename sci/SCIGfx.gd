@@ -376,7 +376,8 @@ func _update_shown() -> void:
 		var ids: Array = run_full[rid]
 		# A whole run is drawn as one string (text_mask clips what covers it);
 		# runs partly gone, or with characters in other colors, per character
-		var whole = ids.size() == r.inked
+		var cells = r.get("cells", false)
+		var whole = ids.size() == r.inked and not cells
 		var color = _glyph_color(ids[0])
 		if whole:
 			for id in ids:
@@ -391,7 +392,8 @@ func _update_shown() -> void:
 				var g = glyphs[id]
 				if g.c > 0x20:
 					text.append({"text": String.chr(g.c), "x": g.x, "y": g.y, "w": g.w, "h": g.h,
-						"color": _glyph_color(id), "greyed": g.greyed, "run_text": r.text, "run_w": r.w, "base": r.base, "cap": r.cap})
+						"color": _glyph_color(id), "greyed": g.greyed, "run_text": r.text, "run_w": r.w, "base": r.base, "cap": r.cap,
+						"cells": cells})
 	shown_text = text
 	shown_cels = cel_list
 

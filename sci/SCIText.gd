@@ -226,6 +226,10 @@ func text_size(text: PackedByteArray, font_id: int, max_w: int) -> Array:
 	return [max_w if max_w else mini(limit, widest), total]
 
 ## Draw characters at the port's pen, moving it (GfxText16::Draw)
+## While set, hi-res text runs are marked to be shown a character per cell
+## (edit controls: typed text must not shift as it grows)
+var _cells := false
+
 func draw_text(text: PackedByteArray, from: int, length: int) -> void:
 	var port = gfx.cur_port
 	var f = _port_font()
@@ -245,7 +249,7 @@ func draw_text(text: PackedByteArray, from: int, length: int) -> void:
 			run = gfx.new_id()
 			var m = _caps(f)
 			run_rec = {"text": "", "x": port.left + port.curx, "y": port.top + port.cury, "w": 0, "h": port.font_h,
-				"base": m.y, "cap": m.y - m.x, "glyphs": [], "inked": 0}
+				"base": m.y, "cap": m.y - m.x, "glyphs": [], "inked": 0, "cells": _cells}
 		elif not printable and run:
 			_end_run(run, run_rec)
 			run = 0
@@ -656,7 +660,9 @@ func _draw_control(o: int, hilite: bool) -> void:
 			var outer = _grow(r, 1)
 			_cursor_visible = false
 			erase_rect(outer)
+			_cells = true
 			text_box(text, r, ALIGN_LEFT, font_id)
+			_cells = false
 			frame_rect(outer)
 			if style & STATE_SELECTED:
 				var old_font = gfx.cur_port.font
@@ -829,7 +835,9 @@ func kEditControl(a: Array) -> int:
 			cursor += 1
 		_cursor_erase()
 		erase_rect(r)
+		_cells = true
 		text_box(text, r, ALIGN_LEFT, -1)
+		_cells = false
 		gfx.bits_show(r)
 		_cursor_draw(r, text, cursor)
 		_set_font(port, old_font)

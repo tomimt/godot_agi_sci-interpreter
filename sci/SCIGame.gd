@@ -94,13 +94,21 @@ class TextOverlay extends Control:
 		for it in items:
 			# The system font's capitals match the bitmap font's, on its baseline
 			var fsize = maxi(6, int(it.cap * px.y / CAP_HEIGHT))
-			var run_w = font.get_string_size(it.run_text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize).x
-			var sx = clampf(it.run_w * px.x / maxf(run_w, 1.0), 0.5, 2.0)
 			var baseline = (it.y + it.base) * px.y
 			var x = it.x * px.x
-			if it.text.length() == 1 and it.run_text.length() > 1:
-				var cw = font.get_char_size(it.text.unicode_at(0), fsize).x * sx
-				x += (it.w * px.x - cw) * 0.5
+			var sx: float
+			if it.get("cells", false):
+				# Typed text: each character centred in its own cell, narrowed
+				# only if wider than the cell, so nothing moves as text is added
+				var cw = font.get_char_size(it.text.unicode_at(0), fsize).x
+				sx = minf(1.0, it.w * px.x / maxf(cw, 1.0))
+				x += (it.w * px.x - cw * sx) * 0.5
+			else:
+				var run_w = font.get_string_size(it.run_text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize).x
+				sx = clampf(it.run_w * px.x / maxf(run_w, 1.0), 0.5, 2.0)
+				if it.text.length() == 1 and it.run_text.length() > 1:
+					var cw = font.get_char_size(it.text.unicode_at(0), fsize).x * sx
+					x += (it.w * px.x - cw) * 0.5
 			var color: Color = palette[it.color & 15]
 			if it.greyed:
 				color.a = 0.55

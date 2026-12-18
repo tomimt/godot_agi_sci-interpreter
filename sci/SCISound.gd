@@ -2,7 +2,8 @@ class_name SCISound
 extends RefCounted
 ## SCI0 DoSound (ScummVM sound/soundcmd.cpp, music.cpp, midiparser_sci.cpp): the
 ## song player. The sound itself comes from a driver: SCIPCjr (PC speaker or
-## PCjr/Tandy) or SCIAdlib (AdLib, also the music of Sound Blaster), all with
+## PCjr/Tandy), SCIAdlib (AdLib, also the music of Sound Blaster) or SCIMidi
+## (General MIDI on the SoundFont at `soundfont_path`), all with
 ## the same interface (init_track, send, tick, render, all_off, set_volume,
 ## voices). With Sound Blaster, sounds that carry a digital sample play that
 ## sample instead of their notes.
@@ -33,7 +34,10 @@ const STATE_PLAYING = 3
 const SIGNAL_END = 0xFFFF
 const SAMPLE_GAIN = 0.5
 
-enum Mode { PC_SPEAKER, PCJR, ADLIB, SOUND_BLASTER }
+enum Mode { PC_SPEAKER, PCJR, ADLIB, SOUND_BLASTER, MIDI }
+
+## The SoundFont for Mode.MIDI (set by the host)
+static var soundfont_path := ""
 
 var vm: SCIVM
 var slots := {} # sound object -> slot dict
@@ -46,7 +50,7 @@ var trace := false # log plays, stops and queue decisions
 
 var mode := Mode.PCJR
 var mix_rate := 22050
-var driver # SCIPCjr or SCIAdlib
+var driver # SCIPCjr, SCIAdlib or SCIMidi
 var _tick_left := 0 # samples until the next 60 Hz tick
 # Handed from the VM thread to mix() (see the audio section)
 var _timeline := [] # [wall ms, slot or null, gen, song tick, loop]
@@ -67,8 +71,15 @@ func _init(machine: SCIVM) -> void:
 func set_mode(m: Mode) -> void:
 	mutex.lock()
 	mode = m
+	var sf: SoundFont = SoundFont.get_cached(soundfont_path) if m == Mode.MIDI and soundfont_path != "" else null
+	if m == Mode.MIDI and sf == null:
+		printerr("[SCI] No SoundFont for General MIDI (%s), using Tandy" % soundfont_path)
+		m = Mode.PCJR
+		mode = m
 	if m == Mode.ADLIB or m == Mode.SOUND_BLASTER:
 		driver = SCIAdlib.new(vm.res.read_sci(SCIResources.TYPE_PATCH, 3), mix_rate)
+	elif m == Mode.MIDI:
+		driver = SCIMidi.new(sf, vm.res.read_sci(SCIResources.TYPE_PATCH, 1), vm.res.read_sci(SCIResources.TYPE_PATCH, 4), mix_rate)
 	else:
 		driver = SCIPCjr.new(m == Mode.PC_SPEAKER, mix_rate)
 	driver.set_volume(master_volume, sound_on)
@@ -79,6 +90,10 @@ func set_mode(m: Mode) -> void:
 ## True if the game has AdLib instruments (patch 3)
 static func has_adlib(res: SCIResources) -> bool:
 	return res.has_resource(SCIResources.TYPE_PATCH, 3)
+
+## True if the game has MT-32 or GM instrument data (patch 1 or 4) for SCIMidi
+static func has_midi(res: SCIResources) -> bool:
+	return res.has_resource(SCIResources.TYPE_PATCH, 1) or res.has_resource(SCIResources.TYPE_PATCH, 4)
 
 func voices() -> int:
 	return driver.voices()
@@ -564,7 +579,7 @@ func _switch(e: Array) -> void:
 		s.a_done = false
 		_seg = {"s": s, "ms": e[0], "tick": e[3], "wrap": 0}
 
-## `frames` mono samples as stereo frames for an AudioStreamGenerator
+## `frames` stereo frames for an AudioStreamGenerator (mono drivers on both sides)
 func mix(frames: int) -> PackedVector2Array:
 	var out = PackedVector2Array()
 	out.resize(frames)
@@ -605,16 +620,27 @@ func mix(frames: int) -> PackedVector2Array:
 					_dispatch(_seg.tick + (ms - _seg.ms) * 0.06)
 				driver.tick()
 			var n = mini(_tick_left, end - pos)
-			var buf: PackedFloat32Array = driver.render(n)
+			# Stereo drivers (SCIMidi) give interleaved left/right samples
+			var stereo = driver.has_method("render_stereo")
+			var buf: PackedFloat32Array = driver.render_stereo(n) if stereo else driver.render(n)
 			var ssize = sample.size()
 			for i in n:
-				var f = buf[i]
+				var l: float
+				var r: float
+				if stereo:
+					l = buf[i * 2]
+					r = buf[i * 2 + 1]
+				else:
+					l = buf[i]
+					r = l
 				if ssize:
 					var si = int(_sample_pos)
 					if si < ssize:
-						f += (sample[si] - 128) * gain
+						var f = (sample[si] - 128) * gain
+						l += f
+						r += f
 						_sample_pos += step
-				out[pos + i] = Vector2(f, f)
+				out[pos + i] = Vector2(l, r)
 			pos += n
 			_tick_left -= n
 		if e != null:
