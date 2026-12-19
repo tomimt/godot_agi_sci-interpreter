@@ -258,12 +258,13 @@ func new_string(s: String) -> int:
 func class_address(n: int) -> int:
 	if n < 0 or n >= class_addr.size():
 		return 0
-	if class_addr[n] == 0:
+	if class_addr[n] == 0 and n < class_script.size() and class_script[n] >= 0:
 		load_script(class_script[n])
 	return class_addr[n]
 
 func load_script(nr: int) -> Dictionary:
 	if scripts.has(nr):
+		scripts[nr].erase("orphan")
 		return scripts[nr]
 	var data = res.read_sci(SCIResources.TYPE_SCRIPT, nr)
 	if data.is_empty():
@@ -328,8 +329,17 @@ func load_script(nr: int) -> Dictionary:
 			for i in nvars:
 				oi.vars[rw(o + nvars * 2 + i * 2)] = i
 			var species = rw(o)
-			if species < class_addr.size():
+			# A script may define classes past vocab 996's table (SQ3's room 93:
+			# ProgPri14 and others, 86-88, the programmers in the cubicles); the
+			# table grows as in ScummVM's Script::initializeClasses.
+			if species < 0xFFFF:
+				if species >= class_addr.size():
+					class_addr.resize(species + 1)
+				for i in range(class_script.size(), class_addr.size()):
+					class_script.append(-1)
 				class_addr[species] = o
+				if class_script[species] < 0:
+					class_script[species] = nr
 		objects[o] = oi
 	s.objs = objs
 	for o in objs:
@@ -354,13 +364,55 @@ func unload_script(nr: int) -> void:
 	if s.running > 0:
 		s.dispose = true
 		return
+	# A script whose classes live objects of other scripts (or clones) still
+	# inherit from stays until they are gone: ScummVM keeps such a script's
+	# segment, and in Sierra's interpreter its freed memory still held the code.
+	# SQ3's room 15 disposes script 988 (Extra) before its eyes, Extras, are
+	# disposed; without this their dispose found no method and they stayed in
+	# the cast, which later stopped Animate before the rat in room 6.
+	if _inherited_from(s):
+		s["orphan"] = true
+		return
+	_free_script(s)
+	_free_orphans()
+
+func _free_script(s: Dictionary) -> void:
 	for o in s.objs:
 		objects.erase(o)
 		for i in class_addr.size():
 			if class_addr[i] == o:
 				class_addr[i] = 0
-	scripts.erase(nr)
+	scripts.erase(s.nr)
 	release(s.base)
+
+## Whether an object other than script s's own (a clone included) has one of s's classes as its class or superclass
+func _inherited_from(s: Dictionary) -> bool:
+	var mine = {}
+	var own = {}
+	for o in s.objs:
+		own[o] = true
+		if objects[o].is_class:
+			mine[o] = true
+	if mine.is_empty():
+		return false
+	# Clones count too, though their metadata names the class's script: LSL2's
+	# newRoom disposes script 3 (Door, AutoDoor) before the cast, and the rooms'
+	# AutoDoor clones then stayed on screen in later rooms.
+	for o in objects:
+		if not own.has(o) and (mine.has(rw(o + 2)) or mine.has(rw(o))):
+			return true
+	return false
+
+## Unload the scripts kept only for objects that inherited from them, once those are gone
+func _free_orphans() -> void:
+	var again = true
+	while again:
+		again = false
+		for nr in scripts.keys():
+			var s = scripts[nr]
+			if s.get("orphan", false) and s.running == 0 and not _inherited_from(s):
+				_free_script(s)
+				again = true
 
 func script_export(nr: int, index: int) -> int:
 	var s = load_script(nr)
@@ -440,6 +492,7 @@ func dispose_clone(o: int) -> void:
 	if objects.has(o) and rw(o + 4) & INFO_CLONE:
 		objects.erase(o)
 		release(o - 8)
+		_free_orphans()
 
 # --- running ----------------------------------------------------------------
 

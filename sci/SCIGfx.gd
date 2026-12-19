@@ -319,12 +319,15 @@ func _out_pixel(o: int) -> int:
 	return v & 0x0F
 
 ## What a pixel shows, for the obj entry of something drawn over it
-func _under(o: int) -> int:
+func _under(o: int, for_text := false) -> int:
 	var v = vis[o]
 	var t = v & 0xF0
 	if t == TAG_PIC:
 		return v
-	if t == TAG_CEL or t == TAG_TEXT_BG:
+	# For text drawn over hi-res text, a glyph pixel gives what is under it too:
+	# the lower text (a drop shadow) is drawn in hi-res, and its bitmap ink
+	# showed in the new text's cells
+	if t == TAG_CEL or t == TAG_TEXT_BG or (t == TAG_TEXT and for_text):
 		return obj[o] & 31
 	return v & 0x0F
 
@@ -336,15 +339,40 @@ func new_id() -> int:
 		_purge()
 	return _next_id
 
-## Forget ids that aren't on display (saved screen areas that still hold them
-## fall back to the original pixels)
+## Forget ids that are nowhere on the screens: not on display, not in the
+## buffer the game draws into (text drawn but not shown yet) and not in a saved
+## screen area. Purging only what wasn't on display turned such text back into
+## the bitmap font when it was shown or restored (often in LSL2).
 func _purge() -> void:
+	var live := _counts.duplicate()
+	_live_ids(vis, obj, live)
+	for d in _bits.values():
+		if not d.o.is_empty():
+			_live_ids(d.v, d.o, live)
+	# A shadow or outline (SCIText._end_run()) lives with the run it belongs to
+	for id in live.keys():
+		var g = glyphs.get(id)
+		if g != null and runs.has(g.run) and runs[g.run].has("shadow"):
+			var sh = runs.get(runs[g.run].shadow)
+			if sh != null:
+				for sid in sh.glyphs:
+					live[sid] = true
 	for id in glyphs.keys():
-		if not _counts.has(id):
+		if not live.has(id):
 			glyphs.erase(id)
 	for id in cels.keys():
-		if not _counts.has(id):
+		if not live.has(id):
 			cels.erase(id)
+	_purge_runs()
+
+## Adds the ids of the tagged pixels of a screen (v) and its obj entries (o) to live
+static func _live_ids(v: PackedByteArray, o: PackedInt32Array, live: Dictionary) -> void:
+	var n = mini(v.size(), o.size())
+	for i in n:
+		if v[i] >= TAG_TEXT:
+			live[o[i] >> 5] = true
+
+func _purge_runs() -> void:
 	for id in runs.keys():
 		var keep = false
 		for g in runs[id].glyphs:
@@ -373,7 +401,22 @@ func _update_shown() -> void:
 		var r = runs.get(rid)
 		if r == null:
 			continue
+		# A drop shadow is drawn with the run it shadows (below), while that is shown
+		if r.has("shadow_of") and run_full.has(r.shadow_of) and runs.has(r.shadow_of):
+			continue
 		var ids: Array = run_full[rid]
+		# The shadow's ink is mostly in this run's cells (which show what is
+		# under them), so it counts while its record is kept
+		var sh = runs.get(r.get("shadow", -1))
+		var sh_color = 0
+		if sh != null:
+			var sids = run_full.get(r.shadow, [])
+			if not sids.is_empty():
+				sh_color = _glyph_color(sids[0])
+			elif glyphs.has(sh.glyphs[0]):
+				sh_color = glyphs[sh.glyphs[0]].fg
+			else:
+				sh = null
 		# A whole run is drawn as one string (text_mask clips what covers it);
 		# runs partly gone, or with characters in other colors, per character
 		var cells = r.get("cells", false)
@@ -384,16 +427,44 @@ func _update_shown() -> void:
 				if _glyph_color(id) != color:
 					whole = false
 					break
+		var dx = sh.x - r.x if sh != null else 0
+		var dy = sh.y - r.y if sh != null else 0
+		# Shadows are drawn as the text moved; outlines (dx = dy = 0) around it
+		var outline = sh != null and dx == 0 and dy == 0
+		if outline:
+			sh = null
 		if whole:
-			text.append({"text": r.text, "x": r.x, "y": r.y, "w": r.w, "h": r.h, "color": color,
-				"greyed": glyphs[ids[0]].greyed, "run_text": r.text, "run_w": r.w, "base": r.base, "cap": r.cap})
+			var e = {"text": r.text, "x": r.x, "y": r.y, "w": r.w, "h": r.h, "color": color,
+				"greyed": glyphs[ids[0]].greyed, "run_text": r.text, "run_w": r.w, "base": r.base, "cap": r.cap}
+			if outline:
+				e["outline"] = sh_color
+			if sh != null:
+				var s = e.duplicate()
+				s.x += dx
+				s.y += dy
+				s.color = sh_color
+				text.append(s)
+			text.append(e)
 		else:
+			var shadows := []
+			var mains := []
 			for id in ids:
 				var g = glyphs[id]
 				if g.c > 0x20:
-					text.append({"text": String.chr(g.c), "x": g.x, "y": g.y, "w": g.w, "h": g.h,
+					var e = {"text": String.chr(g.c), "x": g.x, "y": g.y, "w": g.w, "h": g.h,
 						"color": _glyph_color(id), "greyed": g.greyed, "run_text": r.text, "run_w": r.w, "base": r.base, "cap": r.cap,
-						"cells": cells})
+						"cells": cells}
+					if outline:
+						e["outline"] = sh_color
+					if sh != null:
+						var s = e.duplicate()
+						s.x += dx
+						s.y += dy
+						s.color = sh_color
+						shadows.append(s)
+					mains.append(e)
+			text.append_array(shadows)
+			text.append_array(mains)
 	shown_text = text
 	shown_cels = cel_list
 
@@ -1246,6 +1317,35 @@ func _list_objects(list: int) -> Array:
 		node = vm.rw(node + 2)
 	return out
 
+## Unlink list entries that are no longer objects. Saves made before script
+## unloading kept inherited classes (SQ3 after room 15) have such entries in the
+## cast; the doit pass stopped at them, so actors after them never moved.
+func _drop_dead_nodes(list: int) -> void:
+	var node = vm.rw(list)
+	var guard = 0
+	while node and guard < 1000:
+		guard += 1
+		var succ = vm.rw(node + 2)
+		var o = vm.rw(node + 6)
+		# A clone whose class was unloaded under it (saves made before
+		# SCIVM._inherited_from() counted clones) is dead too
+		var orphan_clone = vm.is_object(o) and vm.rw(o + 4) & SCIVM.INFO_CLONE \
+			and not (vm.is_object(vm.rw(o + 2)) and vm.objects[vm.rw(o + 2)].is_class)
+		if orphan_clone:
+			vm.dispose_clone(o)
+		if orphan_clone or not vm.is_object(o):
+			var pred = vm.rw(node)
+			if pred:
+				vm.ww(pred + 2, succ)
+			else:
+				vm.ww(list, succ)
+			if succ:
+				vm.ww(succ, pred)
+			else:
+				vm.ww(list + 2, pred)
+			print("[SCI] Dropped a dead object $%04x from the cast" % o)
+		node = succ
+
 ## Cast entries sorted by y, then z, then list order (makeSortedList)
 func _sorted_cast(list: int) -> Array:
 	var out = []
@@ -1272,6 +1372,7 @@ func kAnimate(a: Array) -> int:
 		if pic_not_valid:
 			_animate_show_pic()
 		return vm.acc
+	_drop_dead_nodes(list)
 	if cycle:
 		# call doit on every object that isn't frozen
 		var node = vm.rw(list)

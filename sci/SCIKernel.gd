@@ -292,6 +292,28 @@ func kSinMult(a: Array) -> int:
 func kCosMult(a: Array) -> int:
 	return int(_s(a[1]) * cos(deg_to_rad(_s(a[0])))) & 0xFFFF
 
+## Early SCI0 names (LSL2) of SinMult and CosMult, and the tangent pair
+## (ScummVM kmath.cpp): angle in degrees, then the factor
+func kTimesSin(a: Array) -> int:
+	return kSinMult(a)
+
+func kTimesCos(a: Array) -> int:
+	return kCosMult(a)
+
+func kTimesTan(a: Array) -> int:
+	var p = _s(a[0]) - 90
+	var scale = _s(a[1]) if a.size() > 1 else 1
+	if p % 90 == 0:
+		return 0
+	return int(-tan(deg_to_rad(p)) * scale) & 0xFFFF
+
+func kTimesCot(a: Array) -> int:
+	var p = _s(a[0])
+	var scale = _s(a[1]) if a.size() > 1 else 1
+	if p % 90 == 0:
+		return 0
+	return int(tan(deg_to_rad(p)) * scale) & 0xFFFF
+
 func kSinDiv(a: Array) -> int:
 	var s = sin(deg_to_rad(_s(a[0])))
 	return int(_s(a[1]) / s) & 0xFFFF if absf(s) > 0.0001 else 0
@@ -580,7 +602,9 @@ func kFormat(a: Array) -> int:
 
 func kGameIsRestarting(a: Array) -> int:
 	var r = 1 if restarting else 0
-	if a.size() == 0 or a[0] == 0:
+	# Only an explicit 0 clears the flag (ScummVM kGameIsRestarting): LSL2
+	# asks again in room 10 after a restart to skip the phone check.
+	if a.size() > 0 and a[0] == 0:
 		restarting = false
 	return r
 

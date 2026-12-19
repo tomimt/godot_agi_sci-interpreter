@@ -84,6 +84,135 @@ func _set_font(port: Dictionary, id: int) -> void:
 	port.font = id
 	port.font_h = font(id).height
 
+# --- symbol fonts -------------------------------------------------------------
+# Some games draw words in made-up alphabets with fonts that put other shapes on
+# the letter codes (SQ3: 603 alien letters after Astro Chicken, 601 mirrored
+# text). Hi-res text would show them as plain letters, so their text stays as
+# bitmaps. A font counts as a symbol font if its capitals A-Z are mostly not
+# recognised as those letters in the game's other fonts (6 of 26 on average), or
+# are recognised better when mirrored. Normal fonts of SQ3 and Larry 2 and 3
+# score 9-20 (and lower mirrored), 603 scores 3.6 and 601 16.6 mirrored.
+
+const _GLYPH_GRID = 6
+const SYMBOL_FONT_SCORE = 6.0
+var _symbol_fonts := {} # font id -> bool
+var _letter_grids := {} # font id -> [26 grids]
+
+func is_symbol_font(id: int) -> bool:
+	if _symbol_fonts.has(id):
+		return _symbol_fonts[id]
+	var mine = _letters(id)
+	var plain = 0.0
+	var mirrored = 0.0
+	var others = 0
+	var flipped = []
+	for g in mine:
+		flipped.append(_mirror_grid(g))
+	for other in vm.res.resource_ids(SCIResources.TYPE_FONT):
+		if other == id:
+			continue
+		var refs = _letters(other)
+		others += 1
+		plain += _recognised(mine, refs)
+		mirrored += _recognised(flipped, refs)
+	var symbol = false
+	if others > 0:
+		plain /= others
+		mirrored /= others
+		symbol = plain < SYMBOL_FONT_SCORE or mirrored > plain
+	if symbol:
+		print("[SCI] Font %d is a symbol font: its text stays bitmaps" % id)
+	_symbol_fonts[id] = symbol
+	return symbol
+
+## How many of 26 letter grids are closest to the same letter of refs
+func _recognised(grids: Array, refs: Array) -> int:
+	var good = 0
+	for i in grids.size():
+		var best = -1
+		var best_v = -2.0
+		for j in refs.size():
+			var v = 0.0
+			var a: PackedFloat32Array = grids[i]
+			var b: PackedFloat32Array = refs[j]
+			for k in a.size():
+				v += a[k] * b[k]
+			if v > best_v:
+				best_v = v
+				best = j
+		if best == i:
+			good += 1
+	return good
+
+func _letters(id: int) -> Array:
+	if _letter_grids.has(id):
+		return _letter_grids[id]
+	var f = font(id)
+	var out = []
+	for c in range(0x41, 0x5B):
+		out.append(_glyph_grid(f, c))
+	_letter_grids[id] = out
+	return out
+
+func _mirror_grid(g: PackedFloat32Array) -> PackedFloat32Array:
+	var n = _GLYPH_GRID
+	var out = PackedFloat32Array()
+	out.resize(n * n)
+	for y in n:
+		for x in n:
+			out[y * n + x] = g[y * n + n - 1 - x]
+	return out
+
+## A glyph's ink scaled to its bounding box on a small grid (bilinear splats),
+## zero mean and unit length, so dot products compare shapes
+func _glyph_grid(f: Dictionary, c: int) -> PackedFloat32Array:
+	var n = _GLYPH_GRID
+	var out = PackedFloat32Array()
+	out.resize(n * n)
+	if c >= f.count or f.offs[c] + 2 > f.data.size():
+		return out
+	var d: PackedByteArray = f.data
+	var p = f.offs[c]
+	var w = d[p]
+	var h = d[p + 1]
+	var rb = (w + 7) >> 3
+	var ink = []
+	var x0 = w
+	var x1 = -1
+	var y0 = h
+	var y1 = -1
+	for y in h:
+		for x in w:
+			var q = p + 2 + y * rb + (x >> 3)
+			if q < d.size() and d[q] & (0x80 >> (x & 7)):
+				ink.append(Vector2i(x, y))
+				x0 = mini(x0, x)
+				x1 = maxi(x1, x)
+				y0 = mini(y0, y)
+				y1 = maxi(y1, y)
+	if ink.is_empty():
+		return out
+	var bw = float(x1 - x0 + 1)
+	var bh = float(y1 - y0 + 1)
+	for v in ink:
+		var fx = (v.x - x0 + 0.5) / bw * n - 0.5
+		var fy = (v.y - y0 + 0.5) / bh * n - 0.5
+		for gy in range(maxi(0, floori(fy)), mini(n, floori(fy) + 2)):
+			for gx in range(maxi(0, floori(fx)), mini(n, floori(fx) + 2)):
+				out[gy * n + gx] += maxf(0.0, 1.0 - absf(gx - fx)) * maxf(0.0, 1.0 - absf(gy - fy))
+	var mean = 0.0
+	for v in out:
+		mean += v
+	mean /= out.size()
+	var norm = 0.0
+	for i in out.size():
+		out[i] -= mean
+		norm += out[i] * out[i]
+	norm = sqrt(maxf(norm, 1e-9))
+	for i in out.size():
+		out[i] /= norm
+	return out
+
 ## Where a font's capitals sit: Vector2i(first row, row below the last) of
 ## the ink of "H" (for hi-res text to share the baseline and cap height)
 func _caps(f: Dictionary) -> Vector2i:
@@ -135,7 +264,7 @@ func _draw_char(f: Dictionary, c: int, top: int, left: int, color: int, greyed: 
 		for y in range(maxi(top, 0), mini(top + ch, SCIGfx.H)):
 			for x in range(maxi(left, 0), mini(left + cw, SCIGfx.W)):
 				var o = y * SCIGfx.W + x
-				gfx.obj[o] = (id << 5) | gfx._under(o)
+				gfx.obj[o] = (id << 5) | gfx._under(o, true)
 				gfx.vis[o] = SCIGfx.TAG_TEXT_BG | (gfx.vis[o] & 0x0F)
 	var w = mini(d[p], SCIGfx.W - left)
 	var h = mini(d[p + 1], SCIGfx.H - top)
@@ -229,6 +358,7 @@ func text_size(text: PackedByteArray, font_id: int, max_w: int) -> Array:
 ## While set, hi-res text runs are marked to be shown a character per cell
 ## (edit controls: typed text must not shift as it grows)
 var _cells := false
+var _recent_runs := [] # ids of the last runs drawn, for finding drop shadows
 
 func draw_text(text: PackedByteArray, from: int, length: int) -> void:
 	var port = gfx.cur_port
@@ -244,12 +374,12 @@ func draw_text(text: PackedByteArray, from: int, length: int) -> void:
 			gfx.fill_rect([port.curx, port.cury, port.curx + w, port.cury + port.font_h], SCIGfx.MASK_VISUAL, port.bg, 0, 0)
 		# Hi-res text covers runs of printable ASCII; other characters (game
 		# specific symbols) stay bitmaps and split the run
-		var printable = gfx.hires_text and c >= 0x20 and c < 0x7F
+		var printable = gfx.hires_text and c >= 0x20 and c < 0x7F and not is_symbol_font(port.font)
 		if printable and not run:
 			run = gfx.new_id()
 			var m = _caps(f)
 			run_rec = {"text": "", "x": port.left + port.curx, "y": port.top + port.cury, "w": 0, "h": port.font_h,
-				"base": m.y, "cap": m.y - m.x, "glyphs": [], "inked": 0, "cells": _cells}
+				"base": m.y, "cap": m.y - m.x, "glyphs": [], "inked": 0, "cells": _cells, "font": port.font}
 		elif not printable and run:
 			_end_run(run, run_rec)
 			run = 0
@@ -267,8 +397,29 @@ func draw_text(text: PackedByteArray, from: int, length: int) -> void:
 		_end_run(run, run_rec)
 
 func _end_run(run: int, rec: Dictionary) -> void:
-	if not rec.glyphs.is_empty():
-		gfx.runs[run] = rec
+	if rec.glyphs.is_empty():
+		return
+	gfx.runs[run] = rec
+	# The same text drawn again over earlier text is a drop shadow (a pixel or
+	# two away) or, in another font at the same place, an outline (Conquests of
+	# Camelot's intro draws each line in font 104, font 103 thickened by a pixel,
+	# then in 103 over it). The earlier run is shown with this one (SCIGfx
+	# _update_shown()), rather than as the letters of it that stick out.
+	for i in range(_recent_runs.size() - 1, -1, -1):
+		var other = gfx.runs.get(_recent_runs[i])
+		if other == null or other.has("shadow_of") or other.has("shadow"):
+			continue
+		var dx = other.x - rec.x
+		var dy = other.y - rec.y
+		var moved = dx != 0 or dy != 0
+		if other.text == rec.text and other.h == rec.h and absi(dx) <= 2 and absi(dy) <= 2 \
+				and (moved or other.font != rec.font):
+			other["shadow_of"] = run
+			rec["shadow"] = _recent_runs[i]
+			break
+	_recent_runs.append(run)
+	if _recent_runs.size() > 32:
+		_recent_runs.pop_front()
 
 ## Text wrapped into rect with an alignment (GfxText16::Box); font -1 is the port's
 func text_box(text: PackedByteArray, r: Array, align: int, font_id: int, show := false) -> void:

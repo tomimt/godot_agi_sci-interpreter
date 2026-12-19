@@ -10,6 +10,8 @@ extends Control
 signal game_exited
 
 const RendererScript = preload("res://AGIPictureRenderer.gd")
+## PC scan codes of the arrows, Home/End/PgUp/PgDn and keypad 5: SCI's directions
+const DIRECTION_KEYS = [0x4800, 0x5000, 0x4B00, 0x4D00, 0x4700, 0x4900, 0x4F00, 0x5100, 0x4C00]
 
 ## Pixels of 16 or more are bare picture pixels (SCIGfx.TAG_PIC): with a
 ## replacement image (use_rep) they take its color, the image covering the
@@ -113,6 +115,12 @@ class TextOverlay extends Control:
 			if it.greyed:
 				color.a = 0.55
 			draw_set_transform(Vector2(x, 0), 0.0, Vector2(sx, 1.0))
+			if it.has("outline"):
+				# An outline font's pixel around the letters (SCIText._end_run())
+				var oc: Color = palette[it.outline & 15]
+				oc.a = color.a
+				draw_string_outline(font, Vector2(0, baseline), it.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize,
+					maxi(1, int(round(px.y * 2.0))), oc)
 			draw_string(font, Vector2(0, baseline), it.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, color)
 		draw_set_transform(Vector2.ZERO)
 
@@ -482,6 +490,11 @@ func _handle_input(event: InputEvent) -> void:
 			_exit()
 		else:
 			var code = _sci_key(event)
+			# A held direction key's repeats would read as new presses, and SCI's
+			# Ego stops on a second press of the same direction: the ego (or SQ3's
+			# gun sight) toggled between moving and stopped and couldn't be aimed.
+			if event.echo and code in DIRECTION_KEYS:
+				code = 0
 			if code != 0:
 				kernel.push_event(SCIKernel.EV_KEY_DOWN, code, _modifiers(event))
 		get_viewport().set_input_as_handled()

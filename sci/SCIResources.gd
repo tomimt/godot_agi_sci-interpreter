@@ -269,6 +269,12 @@ static func huffman(src: PackedByteArray, out_len: int) -> PackedByteArray:
 func has_resource(type: int, nr: int) -> bool:
 	return _map.get(type, {}).has(nr)
 
+## The numbers of every resource of a type, in ascending order
+func resource_ids(type: int) -> Array:
+	var ids = _map.get(type, {}).keys()
+	ids.sort()
+	return ids
+
 ## Names from a vocab resource in the selector/kernel name layout (997, 999): u16
 ## count, u16 offsets, each string a u16 length and its characters. 997's count
 ## is one short (ScummVM Kernel::loadSelectorNames), so one more entry is read
