@@ -25,6 +25,8 @@ var mode_opt: OptionButton
 var mask_opt: OptionButton
 var start_btn: Button
 var dither_opt: OptionButton # SCI: "Dithered" / "Mixed colors"
+var video_opt: OptionButton # SCI: display mode in the game (SCIVideo.Mode), offered per the game's drivers
+var video_choice := SCIVideo.Mode.EGA
 const SCREENSHOT_DIR = "user://screenshots"
 const RECENT_FILE = "user://recent_games.cfg"
 const RECENT_MAX = 10
@@ -177,6 +179,12 @@ func setup_ui():
 			soundfont_dialog.popup_centered()
 	)
 	_add_labeled(bar, "Game sound:", sound_opt)
+	# SCI only: the game's display, EGA or a mode the game folder has a driver for
+	video_opt = OptionButton.new()
+	video_opt.tooltip_text = "SCI game graphics: EGA, or CGA (4 colors), CGA black & white or Hercules (amber or green) through the game's own driver files (CGA320C.DRV, CGA320BW.DRV or CGA320M.DRV, HERCMONO.DRV). SCI0's MCGA looks the same as EGA."
+	video_opt.item_selected.connect(func(idx): video_choice = video_opt.get_item_id(idx))
+	_add_labeled(bar, "Graphics:", video_opt)
+	video_opt.get_parent().hide()
 	# General MIDI plays on a SoundFont the user picks once
 	soundfont_btn = Button.new()
 	soundfont_btn.text = "SoundFont..."
@@ -370,6 +378,7 @@ func start_sci_game():
 	game.hires_text = hires_text
 	game.replace_pictures = replace_images
 	game.replace_views = replace_images
+	game.video_mode = sci_video_mode()
 	if has_node("Renderer"):
 		game.use_enhanced_palette = $Renderer.use_enhanced_palette
 		game.mixed_colors = $Renderer.sci_mixed_colors
@@ -425,6 +434,7 @@ func try_load_images():
 		$Renderer.engine = "sci" if sci else "agi"
 	if dither_opt:
 		dither_opt.get_parent().visible = sci
+	_update_video_options(sci)
 	if start_btn:
 		start_btn.disabled = false
 		start_btn.tooltip_text = "Run the game (SCI support is in progress; Shift+Esc returns here)" if sci else "Run the game with these settings"
@@ -449,6 +459,24 @@ func try_load_images():
 		printerr("No images found!")
 	if browse_views:
 		show_view_by_index(0)
+
+## The Graphics choices of an SCI game: EGA and the modes its folder has drivers
+## for. The choice is kept; where it isn't offered, EGA is shown.
+func _update_video_options(sci: bool) -> void:
+	if video_opt == null:
+		return
+	video_opt.get_parent().visible = sci
+	video_opt.clear()
+	var modes = SCIVideo.available(current_game_dir) if sci else [SCIVideo.Mode.EGA]
+	for m in modes:
+		video_opt.add_item(SCIVideo.NAMES[m], m)
+	video_opt.select(video_opt.get_item_index(video_choice if video_choice in modes else SCIVideo.Mode.EGA))
+
+## The Graphics mode to run the shown SCI game in
+func sci_video_mode() -> SCIVideo.Mode:
+	if video_opt == null or video_opt.selected < 0:
+		return SCIVideo.Mode.EGA
+	return video_opt.get_item_id(video_opt.selected) as SCIVideo.Mode
 
 ## The Game sound choices: AdLib and Sound Blaster only for SCI games that have
 ## AdLib instruments, General MIDI for SCI games with MT-32 or GM instrument

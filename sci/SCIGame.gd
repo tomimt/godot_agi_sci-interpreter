@@ -131,6 +131,10 @@ var hires_text := false
 var replace_pictures := false
 var replace_views := false
 var mixed_colors := false # dithered picture colors shown as one mixed color
+## SCIVideo.Mode: EGA, or CGA / CGA black & white / Hercules through the game's
+## own driver (SCIVideo.SHADER); those turn off the options above, which are
+## for the EGA picture
+var video_mode := SCIVideo.Mode.EGA
 
 var res: SCIResources
 var vm: SCIVM
@@ -182,6 +186,21 @@ func _ready() -> void:
 	mat.set_shader_parameter("palette", colors)
 	_texture_rect.material = mat
 	_material = mat
+	var video := {}
+	if video_mode != SCIVideo.Mode.EGA:
+		video = SCIVideo.load_mode(game_dir, video_mode)
+		if video.is_empty():
+			push_warning("No driver for %s in %s: EGA is used" % [SCIVideo.NAMES[video_mode], game_dir])
+		else:
+			hires_text = false
+			replace_pictures = false
+			replace_views = false
+			mixed_colors = false
+			mat.shader.code = SCIVideo.SHADER
+			mat.set_shader_parameter("kind", video.kind)
+			mat.set_shader_parameter("colors", video.colors)
+			var pat = Image.create_from_data(video.patterns.size(), 1, false, Image.FORMAT_R8, video.patterns)
+			mat.set_shader_parameter("pat_tex", ImageTexture.create_from_image(pat))
 	if mixed_colors:
 		# Every color pair (SCIPicture.raw byte) averaged in linear light, as
 		# the browser does
@@ -218,6 +237,10 @@ func _ready() -> void:
 	_cursor_rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	_cursor_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_cursor_rect.visible = false
+	if not video.is_empty():
+		# The cursor's white in the mode's brightest color (CGA palette entry 3,
+		# the monochrome color)
+		_cursor_rect.modulate = video.colors[3]
 	_texture_rect.add_child(_cursor_rect)
 
 	res = SCIResources.new()
@@ -318,6 +341,7 @@ func _process(_delta: float) -> void:
 		if _texture == null:
 			_texture = ImageTexture.create_from_image(img)
 			_texture_rect.texture = _texture
+			_material.set_shader_parameter("screen_tex", _texture)
 		else:
 			_texture.update(img)
 		if mixed_colors:

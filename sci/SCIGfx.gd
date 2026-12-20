@@ -138,7 +138,8 @@ func _init(machine: SCIVM) -> void:
 			"nsLeft", "nsTop", "nsRight", "nsBottom", "lsLeft", "lsTop", "lsRight", "lsBottom",
 			"underBits", "brLeft", "brTop", "brRight", "brBottom", "illegalBits", "xStep", "yStep",
 			"client", "dx", "dy", "b-i1", "b-i2", "b-di", "b-incr", "b-xAxis", "b-moveCnt",
-			"moveSpeed", "canBeHere", "cantBeHere", "moveDone", "doit", "delete", "overlay", "motionCue"]:
+			"moveSpeed", "canBeHere", "cantBeHere", "moveDone", "doit", "delete", "overlay", "motionCue",
+			"mover", "heading", "isBlocked", "looper"]:
 		_s[n] = vm.sel.get(n, -1)
 
 ## Closes every window and forgets saved screen areas (restore, restart)
@@ -1271,8 +1272,77 @@ func kDoBresen(a: Array) -> int:
 		_sp(mover, "b-moveCnt", move_cnt)
 	return 1 if completed else 0
 
-func kDoAvoider(_a: Array) -> int:
-	return vm.acc
+# DoAvoider(avoider [, timesStep]): Avoid's step (ScummVM kDoAvoider). Runs the
+# client's mover, and when the client is blocked tries the other headings in 45
+# degree turns (direction picked at random per blocked spell, kept in the
+# avoider's heading) and returns the first where it can be, else -1. Actors with
+# an avoider are moved only through this: without the mover's doit, Larry 2's
+# airport agents chased him forever and never grabbed him.
+func kDoAvoider(a: Array) -> int:
+	var avoider = a[0]
+	var times = SCIVM.s16(a[1]) if a.size() > 1 else 1
+	if not vm.is_object(avoider):
+		return 0xFFFF
+	var client = vm.get_prop(avoider, _s.client)
+	if not vm.is_object(client):
+		return 0xFFFF
+	var mover = vm.get_prop(client, _s.mover)
+	if mover == 0 or not vm.is_object(mover):
+		return 0xFFFF
+	vm.invoke(mover, _s.doit)
+	mover = vm.get_prop(client, _s.mover)
+	if mover == 0 or not vm.is_object(mover) or not vm.is_object(avoider):
+		return 0xFFFF
+	var cx = _gp(client, "x")
+	var cy = _gp(client, "y")
+	var mx = _gp(mover, "x")
+	var my = _gp(mover, "y")
+	var heading = _gp(avoider, "heading")
+	var result = 0xFFFF
+	if vm.invoke(client, _s.isBlocked) == 0:
+		if heading == -1:
+			return 0xFFFF
+		heading = -1
+		var angle = SCIKernel.get_angle(cx, cy, mx, my)
+		var looper = vm.get_prop(client, _s.looper)
+		if looper and vm.is_object(looper):
+			vm.invoke(looper, _s.doit, [angle, client])
+		else:
+			kDirLoop([client, angle])
+	else:
+		if heading == -1:
+			heading = 45 if randi() & 1 else -45
+		var ch = (_gp(client, "heading") / 45) * 45
+		var xs = _gp(client, "xStep") * times
+		var ys = _gp(client, "yStep") * times
+		var nh = ch
+		while true:
+			var nx = cx
+			var ny = cy
+			if nh in [45, 90, 135]:
+				nx += xs
+			elif nh in [225, 270, 315]:
+				nx -= xs
+			if nh in [0, 45, 315]:
+				ny -= ys
+			elif nh in [135, 180, 225]:
+				ny += ys
+			_sp(client, "x", nx & 0xFFFF)
+			_sp(client, "y", ny & 0xFFFF)
+			if vm.invoke(client, _s.canBeHere) != 0:
+				result = nh
+				break
+			nh += heading
+			if nh >= 360:
+				nh -= 360
+			if nh < 0:
+				nh += 360
+			if nh == ch:
+				_sp(client, "x", cx & 0xFFFF)
+				_sp(client, "y", cy & 0xFFFF)
+				break
+	_sp(avoider, "heading", heading & 0xFFFF)
+	return result
 
 # SetJump(mover, dx, dy, gy): the starting xStep/yStep of a jump arc that
 # lands dx, dy away under gravity gy (ScummVM kSetJump).
