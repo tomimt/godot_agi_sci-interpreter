@@ -14,7 +14,7 @@ compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 
 [application]
 
-config/name="AGI_Emulator"
+config/name="AGI/Sci Interpreter"
 run/main_scene="uid://doi517edlsqp5"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 config/icon="res://icon.svg"

@@ -3,3 +3,5 @@
 /android/
 *.tmp
 /agi_data/
+/builds/
+export_presets.cfg
