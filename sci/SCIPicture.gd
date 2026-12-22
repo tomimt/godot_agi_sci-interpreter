@@ -169,13 +169,17 @@ func screen_ctl() -> PackedByteArray:
 ## pixels (a two-color byte whose neighbours mostly differ, or a one-color byte
 ## next to a two-color one) are rewritten as the pair they show with their four
 ## neighbours, if those all differ from it, at least two agree and at least two
-## diagonal neighbours show the pixel's own color. The pair keeps
+## diagonal neighbours show the pixel's own color. Checkerboards of two plain
+## colors (Police Quest 2's walls; no two-color byte anywhere) are found the same
+## way: a one-color pixel whose neighbours all show one other color and whose
+## diagonals all show its own, and the pixels next to it. The pair keeps
 ## its phase, so the dithered picture is unchanged; only the mixed colors differ.
 func _fix_layered_dither() -> void:
 	var out := raw.duplicate()
 	var counts := PackedInt32Array()
 	counts.resize(16)
 	var offs = [-1, 1, -SCREEN_W, SCREEN_W]
+	var checker := _plain_checker()
 	for y in PIC_H:
 		for x in SCREEN_W:
 			var o = y * SCREEN_W + x
@@ -195,8 +199,14 @@ func _fix_layered_dither() -> void:
 			if c & 0xF0:
 				if same >= 2:
 					continue
-			elif not two_nb:
-				continue
+			elif not two_nb and not checker[o]:
+				var near = false
+				for n in nbs:
+					if checker[n]:
+						near = true
+						break
+				if not near:
+					continue
 			var a = vis[o]
 			counts.fill(0)
 			var mixed_ok = true
@@ -227,6 +237,44 @@ func _fix_layered_dither() -> void:
 			var c2 = a if (x ^ y) & 1 else b
 			out[o] = c1 | ((c1 ^ c2) << 4)
 	raw = out
+
+## One-color pixels inside a checkerboard of two plain colors: the four
+## neighbours (at least three on screen) show one other color, the diagonals
+## the pixel's own
+func _plain_checker() -> PackedByteArray:
+	var out := PackedByteArray()
+	out.resize(raw.size())
+	for y in PIC_H:
+		for x in SCREEN_W:
+			var o = y * SCREEN_W + x
+			if raw[o] & 0xF0:
+				continue
+			var a = vis[o]
+			var b = -1
+			var n = 0
+			var ok = true
+			for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
+				var nx = x + d.x
+				var ny = y + d.y
+				if nx < 0 or nx >= SCREEN_W or ny < 0 or ny >= PIC_H:
+					continue
+				var v = vis[ny * SCREEN_W + nx]
+				if v == a or (b >= 0 and v != b):
+					ok = false
+					break
+				b = v
+				n += 1
+			if not ok or n < 3:
+				continue
+			for d in [Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
+				var nx = x + d.x
+				var ny = y + d.y
+				if nx >= 0 and nx < SCREEN_W and ny >= 0 and ny < PIC_H and vis[ny * SCREEN_W + nx] != a:
+					ok = false
+					break
+			if ok:
+				out[o] = 1
+	return out
 
 func _draw_vector_data(data: PackedByteArray) -> bool:
 	var color = 0

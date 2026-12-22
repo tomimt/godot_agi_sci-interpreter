@@ -23,6 +23,8 @@ var _save_dir := 0
 ## idle GetEvent loop sleeps a little (set by the host; headless runs leave it off)
 var realtime := false
 var _polls := 0
+const THROTTLE_MSEC = 30 # shortest cycle that animated (ScummVM's speedThrottler)
+var _throttle_last := 0
 
 ## Input from the host: events are {type, message, modifiers, x, y} in screen
 ## coordinates (320x200); mouse_x/y and modifiers are the current state
@@ -606,6 +608,20 @@ func kGameIsRestarting(a: Array) -> int:
 	# asks again in room 10 after a restart to skip the phone check.
 	if a.size() > 0 and a[0] == 0:
 		restarting = false
+	# Games call this at the end of each cycle (Game::doit): as ScummVM, a
+	# cycle that animated is stretched to THROTTLE_MSEC. Without it a game at
+	# speed 0 ran hundreds of cycles a second, and Larry 3's speed test (room
+	# 290, cycles in a second into global 123) asked for 99 workouts on each
+	# gym machine instead of about 11. ScummVM throttles room 290 always.
+	if realtime:
+		if vm.rw(vm.globals + 22) == 290 and vm.obj_name(vm.game_object) == "LSL3":
+			gfx.animated = true
+		if gfx.animated:
+			gfx.animated = false
+			var left = _throttle_last + THROTTLE_MSEC - Time.get_ticks_msec()
+			if left > 0 and not vm.halted:
+				OS.delay_msec(left)
+			_throttle_last = Time.get_ticks_msec()
 	return r
 
 func kHaveMouse(_a: Array) -> int:

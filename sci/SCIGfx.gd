@@ -47,6 +47,8 @@ var display := PackedByteArray()
 var display_serial := 0
 var display_mutex := Mutex.new()
 var pic_not_valid := 0
+## Set by Animate; SCIKernel.kGameIsRestarting() throttles the cycle and clears it
+var animated := false
 var pic_number := -1
 
 ## Replacement images and hi-res text (set by the host before the game starts).
@@ -161,6 +163,9 @@ func load_state(d: Dictionary) -> void:
 	band_count = d.band_count
 	pri_top = d.pri_top
 	pri_bottom = d.pri_bottom
+	# Saves made before old-style games got their own bands have the new default
+	if band_count == 14 and pri_top == 42 and pri_bottom == 190 and _uses_old_gfx():
+		_bands_init(15, 42, 200)
 
 ## A port: origin (top, left) on screen, rect in its own coordinates, pen and
 ## background colors, font, pen mode (1 erases behind characters, 2 inverts),
@@ -184,6 +189,11 @@ func _hp(obj: int, n: String) -> bool:
 
 # --- priority bands (ScummVM GfxPorts::priorityBandsInit) -----------------------
 
+## Bands start as 14 down to row 190; SCI0 games with the old graphics
+## functions (the DrawPic add-to flag) get 15 down to row 200 once that is
+## detected (_uses_old_gfx(); ScummVM kernelInitPriorityBands). Police Quest 2's
+## shooting range door has priority 10 at y 137 with 15 bands, 9 with 14; its
+## control box then reached up into the booth row and walled Sonny in.
 func _bands_init(count: int, top: int, bottom: int) -> void:
 	band_count = count
 	pri_top = top
@@ -200,10 +210,14 @@ func _bands_init(count: int, top: int, bottom: int) -> void:
 			_bands[y] -= 1
 	for y in range(bottom, H + 1):
 		_bands[y] = count
+	# A bottom of 200 is one past the screen (ScummVM and Sierra adjust it)
+	if pri_bottom == 200:
+		pri_bottom -= 1
 
 func coord_to_priority(y: int) -> int:
-	if y < pri_top:
-		return _bands[pri_top]
+	# No test against the top band: Sierra had none (ScummVM, Larry 2's airplane)
+	if y < 0:
+		return _bands[0]
 	if y > pri_bottom:
 		return _bands[pri_bottom]
 	return _bands[y]
@@ -653,8 +667,10 @@ func draw_cel(nr: int, loop: int, cel: int, r: Array, priority: int) -> void:
 ## picture doesn't show there)
 func _draw_mixed_cel(c: Dictionary, pairs: PackedByteArray, s: Array, ox: int, oy: int, priority: int, only_vis: bool) -> void:
 	var pix: PackedByteArray = c.pix
+	var holes: PackedByteArray = c.mix_holes
 	var key = c.key
 	var w = c.w
+	var rep_pic = replace_pictures and res.has_picture_image(base_pic)
 	for y in range(s[1], s[3]):
 		var row = (y - oy) * w - ox
 		var o = y * W
@@ -667,6 +683,8 @@ func _draw_mixed_cel(c: Dictionary, pairs: PackedByteArray, s: Array, ox: int, o
 					continue
 				pri[o + x] = priority
 			var pair = pairs[row + x]
+			if holes[row + x]:
+				pair = _mix_hole_around(pix, key, w, ox, oy, s, x, y, col & 0x0F, priority, only_vis, rep_pic)
 			if pair & 0xF0:
 				vis[o + x] = TAG_PIC | col
 				mix[(o + x) * 2] = pair
@@ -674,11 +692,48 @@ func _draw_mixed_cel(c: Dictionary, pairs: PackedByteArray, s: Array, ox: int, o
 			else:
 				vis[o + x] = col
 
+## For a cel pixel dithered with transparency (_cel_pairs' mix_holes) at screen
+## (x, y): its pair with the color that shows through the cel's transparent
+## pixels next to it, which are tagged with the same pair (unless something
+## mixed or replaced is there, or the cel is behind it)
+func _mix_hole_around(pix: PackedByteArray, key: int, w: int, ox: int, oy: int, s: Array,
+		x: int, y: int, col: int, priority: int, only_vis: bool, rep_pic: bool) -> int:
+	var under = -1
+	for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
+		var nx = x + d.x
+		var ny = y + d.y
+		if nx < s[0] or ny < s[1] or nx >= s[2] or ny >= s[3]:
+			continue
+		if pix[(ny - oy) * w + nx - ox] != key:
+			continue
+		var n = ny * W + nx
+		var v = vis[n]
+		var u = v & 0x0F
+		if u == col:
+			continue
+		if under < 0:
+			under = u
+		if not only_vis and priority < pri[n]:
+			continue
+		var t = v & 0xF0
+		if t > TAG_PIC or (t == TAG_PIC and (mix[n * 2] & 0xF0 or (rep_pic and not mix[n * 2 + 1]))):
+			continue
+		vis[n] = TAG_PIC | u
+		mix[n * 2] = u | ((u ^ col) << 4)
+		mix[n * 2 + 1] = 1
+	if under < 0:
+		return col
+	return col | ((col ^ under) << 4)
+
 ## Color pairs of a cel's dithered pixels (as SCIPicture.raw bytes, one per cel
 ## pixel; a plain color elsewhere), or empty if it has none. A pixel is taken
 ## as dithered when its opaque neighbours (at least two) all differ from it, at
 ## least two of them agree, and at least two diagonal neighbours repeat its
-## color, as SCIPicture._fix_layered_dither() tests. Cached in the cel.
+## color, as SCIPicture._fix_layered_dither() tests, or when it is in a run of
+## two alternating colors (a dither one pixel high or wide, at the cel's edge).
+## A pixel with only transparent neighbours and its color on the diagonals
+## (dithered with transparency) is marked in `mix_holes` instead, and is paired
+## with what shows through when drawn (_mix_hole_around()). Cached in the cel.
 func _cel_pairs(c: Dictionary) -> PackedByteArray:
 	if c.has("mix_pairs"):
 		return c.mix_pairs
@@ -688,6 +743,8 @@ func _cel_pairs(c: Dictionary) -> PackedByteArray:
 	var h: int = c.h
 	var out := PackedByteArray()
 	out.resize(w * h)
+	var holes := PackedByteArray()
+	holes.resize(w * h)
 	var any = false
 	var counts := PackedInt32Array()
 	counts.resize(16)
@@ -702,6 +759,7 @@ func _cel_pairs(c: Dictionary) -> PackedByteArray:
 				continue
 			counts.fill(0)
 			var n = 0
+			var holes_around = 0
 			var dithered = true
 			for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
 				var nx = x + d.x
@@ -710,27 +768,56 @@ func _cel_pairs(c: Dictionary) -> PackedByteArray:
 					continue
 				var b = pix[ny * w + nx]
 				if b == key:
+					holes_around += 1
 					continue
 				if b == a:
 					dithered = false
 					break
 				counts[b & 0x0F] += 1
 				n += 1
-			if not dithered or n < 2:
-				continue
-			var best = -1
-			for i in 16:
-				if counts[i] >= 2 and (best < 0 or counts[i] > counts[best]):
-					best = i
-			if best < 0:
+			if not dithered:
 				continue
 			var diag = 0
+			var diag_holes = 0
+			var diag_in = 0
 			for d in [Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
 				var nx = x + d.x
 				var ny = y + d.y
-				if nx >= 0 and ny >= 0 and nx < w and ny < h and pix[ny * w + nx] == a:
-					diag += 1
-			if diag < 2:
+				if nx >= 0 and ny >= 0 and nx < w and ny < h:
+					diag_in += 1
+					var b = pix[ny * w + nx]
+					if b == a:
+						diag += 1
+					elif b == key:
+						diag_holes += 1
+			if n <= 1 and holes_around >= 2:
+				# Dithered with transparency (every other pixel drawn): mixed
+				# with what shows through, when drawn. A diagonal line has
+				# transparent diagonal neighbours; lettering and outlines don't
+				# repeat the color two pixels away.
+				if diag_holes == 0 and diag >= 1 and (diag >= 2 or diag_in <= 2):
+					var far = 0
+					for d in [Vector2i(-2, 0), Vector2i(2, 0), Vector2i(0, -2), Vector2i(0, 2)]:
+						var nx = x + d.x
+						var ny = y + d.y
+						if nx >= 0 and ny >= 0 and nx < w and ny < h and pix[ny * w + nx] == a:
+							far += 1
+					if far >= 2:
+						holes[o] = 1
+						any = true
+				continue
+			var best = -1
+			if n >= 2 and diag >= 2:
+				for i in 16:
+					if counts[i] >= 2 and (best < 0 or counts[i] > counts[best]):
+						best = i
+			if best < 0:
+				# A run of two alternating colors, as a dither one pixel high
+				# (or wide) shows at a cel's edge
+				best = _alternating(pix, w, h, x, y, 1, 0, key)
+				if best < 0:
+					best = _alternating(pix, w, h, x, y, 0, 1, key)
+			if best < 0:
 				continue
 			out[o] = (a & 0x0F) | (((a ^ best) & 0x0F) << 4)
 			any = true
@@ -766,7 +853,27 @@ func _cel_pairs(c: Dictionary) -> PackedByteArray:
 				if n >= 2:
 					out[o] = (a & 0x0F) | (((a ^ other) & 0x0F) << 4)
 	c["mix_pairs"] = out if any else PackedByteArray()
+	c["mix_holes"] = holes if any else PackedByteArray()
 	return c.mix_pairs
+
+## The other color of an a-b-a-b run through cel pixel (x, y) along (dx, dy)
+## (its neighbours both that color, and one pixel past them this one's), or -1
+static func _alternating(pix: PackedByteArray, w: int, h: int, x: int, y: int, dx: int, dy: int, key: int) -> int:
+	if x - dx < 0 or y - dy < 0 or x + dx >= w or y + dy >= h:
+		return -1
+	var a = pix[y * w + x]
+	var b = pix[(y - dy) * w + x - dx]
+	if b == key or b == a or pix[(y + dy) * w + x + dx] != b:
+		return -1
+	var x2 = x - 2 * dx
+	var y2 = y - 2 * dy
+	if x2 >= 0 and y2 >= 0 and pix[y2 * w + x2] == a:
+		return b & 0x0F
+	x2 = x + 2 * dx
+	y2 = y + 2 * dy
+	if x2 < w and y2 < h and pix[y2 * w + x2] == a:
+		return b & 0x0F
+	return -1
 
 ## The replacement image of a cel ({img, cover}), or {}
 func _cel_replacement(nr: int, loop: int, cel: int) -> Dictionary:
@@ -883,11 +990,14 @@ func _uses_old_gfx() -> bool:
 		if not found:
 			_old_gfx = _s.motionCue < 0
 		print("[SCI] DrawPic style: %s" % ("old (add-to flag)" if _old_gfx else "new (clear flag)"))
+		if _old_gfx and band_count == 14 and pri_top == 42 and pri_bottom == 190:
+			_bands_init(15, 42, 200)
 	return _old_gfx
 
 # --- kernel: pictures and ports ------------------------------------------------
 
 func kDrawPic(a: Array) -> int:
+	_uses_old_gfx() # picks the priority bands before the first picture
 	var add = false
 	if a.size() >= 3:
 		add = a[2] != 0
@@ -984,7 +1094,7 @@ func kGraph(a: Array) -> int:
 		12, 13: # update box, redraw box
 			bits_show([s[2], s[1], s[4], s[3]])
 		14: # adjust priority bands
-			_bands_init(14, s[1], s[2])
+			_bands_init(15 if _uses_old_gfx() else 14, s[1], s[2])
 	return vm.acc
 
 # --- kernel: views ---------------------------------------------------------------
@@ -1435,6 +1545,7 @@ func _sorted_cast(list: int) -> Array:
 	return out
 
 func kAnimate(a: Array) -> int:
+	animated = true
 	var list = a[0] if a.size() > 0 else 0
 	var cycle = a.size() > 1 and a[1] != 0
 	var old_pnv = pic_not_valid
@@ -1572,10 +1683,10 @@ func _animate_update(cast: Array) -> void:
 				_control_box(e.rect, e.priority)
 
 ## Mark a still cel's base on the control screen (color 15) so actors can't walk through it
-func _control_box(r: Array, priority: int) -> void:
+func _control_box(r: Array, priority: int, control := 15) -> void:
 	var rr = r.duplicate()
 	rr[1] = clampi(priority_to_coord(priority) - 1, r[1], r[3] - 1)
-	fill_rect(rr, MASK_CONTROL, 0, 0, 15)
+	fill_rect(rr, MASK_CONTROL, 0, 0, control)
 
 func _animate_show_pic() -> void:
 	bits_show_port(pic_port)
@@ -1589,8 +1700,13 @@ func kAddToPic(a: Array) -> int:
 	var old_port = cur_port
 	cur_port = pic_port
 	if a.size() >= 7:
+		# The 7th argument is the control color of the box under the cel, -1 for
+		# none (ScummVM addToPicDrawView); a cast entry gets 15. Police Quest 2's
+		# shooting range adds its doorway with control 12, the color that
+		# opens the door; with 15 the way out of the booths was walled off.
 		var e = {"view": a[0], "loop": SCIVM.s16(a[1]), "cel": SCIVM.s16(a[2]), "x": SCIVM.s16(a[3]),
-			"y": SCIVM.s16(a[4]), "z": 0, "priority": SCIVM.s16(a[5]), "signal": 0 if SCIVM.s16(a[6]) != -1 else SIG_IGNORE_ACTOR}
+			"y": SCIVM.s16(a[4]), "z": 0, "priority": SCIVM.s16(a[5]), "signal": 0 if SCIVM.s16(a[6]) != -1 else SIG_IGNORE_ACTOR,
+			"control": SCIVM.s16(a[6])}
 		_add_to_pic([e])
 	elif a.size() > 0 and a[0]:
 		_add_to_pic(_sorted_cast(a[0]))
@@ -1605,7 +1721,7 @@ func _add_to_pic(cast: Array) -> void:
 		e.rect = cel_rect(e.view, e.loop, e.cel, e.x, e.y, e.z)
 		draw_cel(e.view, e.loop, e.cel, e.rect, e.priority)
 		if not (e.signal & SIG_IGNORE_ACTOR):
-			_control_box(e.rect, e.priority)
+			_control_box(e.rect, e.priority, e.get("control", 15))
 
 # --- output -----------------------------------------------------------------------
 

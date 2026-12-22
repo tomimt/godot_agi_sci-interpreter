@@ -249,6 +249,13 @@ var last_input := ""
 var t_char := PackedInt32Array()
 var t_fg := PackedByteArray()
 var t_bg := PackedByteArray()
+# Game-area pixels (160x168) where a sprite was shown after the text cell there
+# was written. Text goes straight to the screen in AGI, and showing a sprite
+# copies its rectangle from the game screen, so the sprite covers that text
+# until the cell is written again (Police Quest's newspaper: its pictures are
+# objects drawn over a clear.text.rect page).
+var text_hidden := PackedByteArray()
+var _any_text_hidden := false
 var text_fg := 15
 var text_bg := 0
 var cur_row := 0
@@ -368,6 +375,7 @@ func _init_game(restart: bool) -> void:
 
 	t_char.resize(TEXT_COLS * TEXT_ROWS)
 	t_char.fill(-1)
+	_clear_text_hidden()
 	t_fg.resize(TEXT_COLS * TEXT_ROWS)
 	t_bg.resize(TEXT_COLS * TEXT_ROWS)
 	text_fg = 15
@@ -922,6 +930,8 @@ func _command(op: int, p: PackedByteArray) -> int:
 				o.flags &= ~(F_ANIMATED | F_DRAWN)
 		0x23: _cmd_draw(objs[p[0]])
 		0x24: # erase
+			if objs[p[0]].flags & F_DRAWN:
+				_hide_text_under(objs[p[0]])
 			objs[p[0]].flags &= ~F_DRAWN
 		0x25: # position
 			var o = objs[p[0]]
@@ -1200,6 +1210,7 @@ func _cmd_draw(o: ScreenObj) -> void:
 	o.y_prev = o.y
 	o.flags |= F_DRAWN
 	o.flags &= ~F_DONT_UPDATE
+	_hide_text_under(o)
 
 func _cmd_distance(p: PackedByteArray) -> void:
 	var a = objs[p[0]]
@@ -1658,6 +1669,7 @@ func _show_pic() -> void:
 	for row in range(game_row, mini(TEXT_ROWS, game_row + 21)):
 		for col in range(TEXT_COLS):
 			t_char[row * TEXT_COLS + col] = -1
+	_clear_text_hidden()
 	_compose()
 
 ## The picture number whose replacement image can be shown now, or -1
@@ -1818,6 +1830,8 @@ func _compose() -> void:
 		_draw_cel(e[2], comp_vis, comp_pri, mask)
 	for e in _sprite_list(true):
 		_draw_cel(e[2], comp_vis, comp_pri, mask)
+		if picture_shown:
+			_hide_text_under(e[2])
 	if picture_shown:
 		shown_vis = comp_vis
 		if replace_views:
@@ -1842,6 +1856,7 @@ func _put_char(row: int, col: int, ch: int, fg: int, bg: int) -> void:
 		return
 	var i = row * TEXT_COLS + col
 	var c = _cell_colors(fg, bg)
+	_show_text_cell(row, col)
 	t_char[i] = ch
 	t_fg[i] = c.x
 	t_bg[i] = c.y
@@ -1876,9 +1891,61 @@ func _clear_rect(r1: int, c1: int, r2: int, c2: int, color: int) -> void:
 	for row in range(maxi(0, r1), mini(TEXT_ROWS - 1, r2) + 1):
 		for col in range(maxi(0, c1), mini(TEXT_COLS - 1, c2) + 1):
 			var i = row * TEXT_COLS + col
+			_show_text_cell(row, col)
 			t_char[i] = 32
 			t_fg[i] = color
 			t_bg[i] = color
+
+func _clear_text_hidden() -> void:
+	if _any_text_hidden or text_hidden.size() != SCRIPT_WIDTH * SCRIPT_HEIGHT:
+		text_hidden.resize(SCRIPT_WIDTH * SCRIPT_HEIGHT)
+		text_hidden.fill(0)
+	_any_text_hidden = false
+
+## A sprite is shown: text in its rectangle, old and new position, is covered
+func _hide_text_under(o: ScreenObj) -> void:
+	if not gfx_mode or o.cel.is_empty():
+		return
+	_hide_text_rect(o.x, o.y - o.y_size + 1, o.x_size, o.y_size)
+	if o.x_prev != o.x or o.y_prev != o.y:
+		_hide_text_rect(o.x_prev, o.y_prev - o.y_size + 1, o.x_size, o.y_size)
+
+func _hide_text_rect(x: int, y: int, w: int, h: int) -> void:
+	# Only where a character cell is on screen; others have nothing to hide
+	var y0 = game_row * 8
+	for gy in range(maxi(0, y), mini(SCRIPT_HEIGHT, y + h)):
+		var row = (gy + y0) / 8
+		if row >= TEXT_ROWS:
+			break
+		var r = gy * SCRIPT_WIDTH
+		for gx in range(maxi(0, x), mini(SCRIPT_WIDTH, x + w)):
+			if t_char[row * TEXT_COLS + gx / 4] >= 0:
+				text_hidden[r + gx] = 1
+				_any_text_hidden = true
+
+## A character cell is written: what is in it shows again
+func _show_text_cell(row: int, col: int) -> void:
+	if not _any_text_hidden:
+		return
+	var y0 = game_row * 8
+	for gy in range(maxi(0, row * 8 - y0), mini(SCRIPT_HEIGHT, row * 8 + 8 - y0)):
+		var r = gy * SCRIPT_WIDTH
+		for gx in range(col * 4, col * 4 + 4):
+			text_hidden[r + gx] = 0
+
+## How much of a text cell sprites cover: 0 none, 1 part, 2 all
+func _cell_hidden(row: int, col: int) -> int:
+	var y0 = game_row * 8
+	var n = 0
+	var total = 0
+	for gy in range(row * 8 - y0, row * 8 + 8 - y0):
+		if gy < 0 or gy >= SCRIPT_HEIGHT:
+			continue
+		var r = gy * SCRIPT_WIDTH
+		for gx in range(col * 4, col * 4 + 4):
+			total += 1
+			n += text_hidden[r + gx]
+	return 0 if n == 0 else (2 if n == total else 1)
 
 func _status_draw() -> void:
 	if not status_enabled:
@@ -2331,6 +2398,7 @@ func _graphics() -> void:
 	# redrawScreen(): back to the game picture, status line and prompt
 	gfx_mode = true
 	t_char.fill(-1)
+	_clear_text_hidden()
 	_status_draw()
 	_prompt_redraw()
 	_compose()
@@ -2949,12 +3017,29 @@ func render_screen() -> PackedByteArray:
 				fb[drow + x * 2] = c
 				fb[drow + x * 2 + 1] = c
 	_update_sprite_mask()
-	# Text cells
+	# Text cells; sprites shown after the text cover it (text_hidden)
+	var under = fb.duplicate() if _any_text_hidden and gfx_mode else PackedByteArray()
 	for row in range(TEXT_ROWS):
 		for col in range(TEXT_COLS):
 			var i = row * TEXT_COLS + col
-			if t_char[i] >= 0:
+			if t_char[i] < 0:
+				continue
+			var hidden = _cell_hidden(row, col) if not under.is_empty() else 0
+			if hidden == 0:
 				_draw_glyph(fb, row * 8, col * 8, t_char[i], t_fg[i], t_bg[i])
+			elif hidden == 1:
+				# Partly covered: the bitmap glyph, then the covered pixels back
+				var hr = hires_text
+				hires_text = false
+				_draw_glyph(fb, row * 8, col * 8, t_char[i], t_fg[i], t_bg[i])
+				hires_text = hr
+				var y0 = game_row * 8
+				for gy in range(maxi(0, row * 8 - y0), mini(SCRIPT_HEIGHT, row * 8 + 8 - y0)):
+					for gx in range(col * 4, col * 4 + 4):
+						if text_hidden[gy * SCRIPT_WIDTH + gx]:
+							var f = (gy + y0) * SCREEN_W + gx * 2
+							fb[f] = under[f]
+							fb[f + 1] = under[f + 1]
 	# Message window
 	if not window.is_empty():
 		_draw_box(fb, window.x, window.y + 0, window.w, window.h, 15, 4)
@@ -2988,6 +3073,11 @@ func _update_sprite_mask() -> void:
 		_clear_mask_rect(menu_box.x, menu_box.y, menu_box.w, menu_box.h, y0)
 	for e in menu_overlay:
 		_clear_mask_rect(e[1] * 8, e[0] * 8, String(e[2]).length() * 8, 8, y0)
+	if _any_text_hidden and window.is_empty() and menu_overlay.is_empty():
+		# Sprites shown over text cover it
+		for i in range(sprite_mask.size()):
+			if text_hidden[i]:
+				sprite_mask[i] = shown_mask[i]
 
 ## Clear sprite_mask under a rectangle given in 320x200 screen pixels
 func _clear_mask_rect(px: int, py: int, w: int, h: int, y0: int) -> void:
