@@ -178,57 +178,91 @@ func _fix_layered_dither() -> void:
 	var out := raw.duplicate()
 	var counts := PackedInt32Array()
 	counts.resize(16)
-	var offs = [-1, 1, -SCREEN_W, SCREEN_W]
+	var nb := PackedInt32Array([0, 0, 0, 0]) # neighbour offsets, -1 off screen
 	var checker := _plain_checker()
+	var last_row = PIC_H - 1
+	# Only two-color and checkerboard pixels and their neighbours can change:
+	# mark them first, so the test below skips the plain areas
+	var cand := PackedByteArray()
+	cand.resize(raw.size())
 	for y in PIC_H:
 		for x in SCREEN_W:
 			var o = y * SCREEN_W + x
+			if raw[o] & 0xF0 or checker[o]:
+				cand[o] = 1
+				if x > 0:
+					cand[o - 1] = 1
+				if x < SCREEN_W - 1:
+					cand[o + 1] = 1
+				if y > 0:
+					cand[o - SCREEN_W] = 1
+				if y < last_row:
+					cand[o + SCREEN_W] = 1
+	for y in PIC_H:
+		for x in SCREEN_W:
+			var o = y * SCREEN_W + x
+			if not cand[o]:
+				continue
+			nb[0] = o - 1 if x > 0 else -1
+			nb[1] = o + 1 if x < SCREEN_W - 1 else -1
+			nb[2] = o - SCREEN_W if y > 0 else -1
+			nb[3] = o + SCREEN_W if y < last_row else -1
 			var c = raw[o]
 			var same = 0
 			var two_nb = false
-			var nbs := PackedInt32Array()
+			var near = false
 			for k in 4:
-				if (k == 0 and x == 0) or (k == 1 and x == SCREEN_W - 1) or (k == 2 and y == 0) or (k == 3 and y == PIC_H - 1):
+				var n = nb[k]
+				if n < 0:
 					continue
-				var n = o + offs[k]
-				nbs.append(n)
-				if raw[n] == c:
+				var r = raw[n]
+				if r == c:
 					same += 1
-				if raw[n] & 0xF0:
+				if r & 0xF0:
 					two_nb = true
+				if checker[n]:
+					near = true
 			if c & 0xF0:
 				if same >= 2:
 					continue
-			elif not two_nb and not checker[o]:
-				var near = false
-				for n in nbs:
-					if checker[n]:
-						near = true
-						break
-				if not near:
-					continue
-			var a = vis[o]
-			counts.fill(0)
-			var mixed_ok = true
-			for n in nbs:
-				if vis[n] == a:
-					mixed_ok = false
-					break
-				counts[vis[n]] += 1
-			if not mixed_ok:
+			elif not two_nb and not checker[o] and not near:
 				continue
+			# The neighbours all show another color; b is the most common one
+			# shown at least twice (the lowest color on a tie)
+			var a = vis[o]
+			var mixed_ok = true
+			for k in 4:
+				var n = nb[k]
+				if n >= 0:
+					var v = vis[n]
+					if v == a:
+						mixed_ok = false
+						break
+					counts[v] += 1
 			var b = -1
-			for i in 16:
-				if counts[i] >= 2 and (b < 0 or counts[i] > counts[b]):
-					b = i
+			if mixed_ok:
+				for k in 4:
+					var n = nb[k]
+					if n >= 0:
+						var v = vis[n]
+						if counts[v] >= 2 and (b < 0 or counts[v] > counts[b] or (counts[v] == counts[b] and v < b)):
+							b = v
+			for k in 4:
+				if nb[k] >= 0:
+					counts[vis[nb[k]]] = 0
 			if b < 0:
 				continue
 			# A checkerboard repeats the pixel diagonally; a lone spray dot doesn't
 			var diag = 0
-			for d in [Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
-				var dx = x + d.x
-				var dy = y + d.y
-				if dx >= 0 and dx < SCREEN_W and dy >= 0 and dy < PIC_H and vis[dy * SCREEN_W + dx] == a:
+			if y > 0:
+				if x > 0 and vis[o - SCREEN_W - 1] == a:
+					diag += 1
+				if x < SCREEN_W - 1 and vis[o - SCREEN_W + 1] == a:
+					diag += 1
+			if y < last_row:
+				if x > 0 and vis[o + SCREEN_W - 1] == a:
+					diag += 1
+				if x < SCREEN_W - 1 and vis[o + SCREEN_W + 1] == a:
 					diag += 1
 			if diag < 2:
 				continue
@@ -244,6 +278,8 @@ func _fix_layered_dither() -> void:
 func _plain_checker() -> PackedByteArray:
 	var out := PackedByteArray()
 	out.resize(raw.size())
+	var last_col = SCREEN_W - 1
+	var last_row = PIC_H - 1
 	for y in PIC_H:
 		for x in SCREEN_W:
 			var o = y * SCREEN_W + x
@@ -252,28 +288,37 @@ func _plain_checker() -> PackedByteArray:
 			var a = vis[o]
 			var b = -1
 			var n = 0
-			var ok = true
-			for d in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
-				var nx = x + d.x
-				var ny = y + d.y
-				if nx < 0 or nx >= SCREEN_W or ny < 0 or ny >= PIC_H:
+			var v: int
+			if x > 0:
+				v = vis[o - 1]
+				if v == a:
 					continue
-				var v = vis[ny * SCREEN_W + nx]
-				if v == a or (b >= 0 and v != b):
-					ok = false
-					break
 				b = v
 				n += 1
-			if not ok or n < 3:
+			if x < last_col:
+				v = vis[o + 1]
+				if v == a or (b >= 0 and v != b):
+					continue
+				b = v
+				n += 1
+			if y > 0:
+				v = vis[o - SCREEN_W]
+				if v == a or (b >= 0 and v != b):
+					continue
+				b = v
+				n += 1
+			if y < last_row:
+				v = vis[o + SCREEN_W]
+				if v == a or (b >= 0 and v != b):
+					continue
+				n += 1
+			if n < 3:
 				continue
-			for d in [Vector2i(-1, -1), Vector2i(1, -1), Vector2i(-1, 1), Vector2i(1, 1)]:
-				var nx = x + d.x
-				var ny = y + d.y
-				if nx >= 0 and nx < SCREEN_W and ny >= 0 and ny < PIC_H and vis[ny * SCREEN_W + nx] != a:
-					ok = false
-					break
-			if ok:
-				out[o] = 1
+			if y > 0 and ((x > 0 and vis[o - SCREEN_W - 1] != a) or (x < last_col and vis[o - SCREEN_W + 1] != a)):
+				continue
+			if y < last_row and ((x > 0 and vis[o + SCREEN_W - 1] != a) or (x < last_col and vis[o + SCREEN_W + 1] != a)):
+				continue
+			out[o] = 1
 	return out
 
 func _draw_vector_data(data: PackedByteArray) -> bool:
@@ -434,18 +479,36 @@ func _draw_line(x0: int, y0: int, x1: int, y1: int, color: int, priority: int, c
 	var top = clampi(y0, 0, SCREEN_H - 1)
 	var right = clampi(x1, 0, SCREEN_W - 1)
 	var bottom = clampi(y1, 0, SCREEN_H - 1)
-	var m = _mask(color, priority, control)
+	var pv = color != 255
+	var pp = priority != 255
+	var pc = control != 255
+	var li = _cur_line
+	var o: int
 	if top == bottom:
 		if right < left:
 			var t = right; right = left; left = t
 		for i in range(left, right + 1):
-			_put(i, top, m, color, priority, control)
+			o = top * SCREEN_W + i
+			if pv:
+				_v[o] = color
+				_li[o] = li
+			if pp:
+				_p[o] = priority
+			if pc:
+				_c[o] = control
 		return
 	if left == right:
 		if top > bottom:
 			var t = top; top = bottom; bottom = t
 		for i in range(top, bottom + 1):
-			_put(left, i, m, color, priority, control)
+			o = i * SCREEN_W + left
+			if pv:
+				_v[o] = color
+				_li[o] = li
+			if pp:
+				_p[o] = priority
+			if pc:
+				_c[o] = control
 		return
 	var dy = bottom - top
 	var dx = right - left
@@ -453,8 +516,22 @@ func _draw_line(x0: int, y0: int, x1: int, y1: int, color: int, priority: int, c
 	var stepx = -1 if dx < 0 else 1
 	dy = absi(dy) << 1
 	dx = absi(dx) << 1
-	_put(left, top, m, color, priority, control)
-	_put(right, bottom, m, color, priority, control)
+	o = top * SCREEN_W + left
+	if pv:
+		_v[o] = color
+		_li[o] = li
+	if pp:
+		_p[o] = priority
+	if pc:
+		_c[o] = control
+	o = bottom * SCREEN_W + right
+	if pv:
+		_v[o] = color
+		_li[o] = li
+	if pp:
+		_p[o] = priority
+	if pc:
+		_c[o] = control
 	if dx > dy:
 		var fraction = dy - (dx >> 1)
 		while left != right:
@@ -463,7 +540,14 @@ func _draw_line(x0: int, y0: int, x1: int, y1: int, color: int, priority: int, c
 				fraction -= dx
 			left += stepx
 			fraction += dy
-			_put(left, top, m, color, priority, control)
+			o = top * SCREEN_W + left
+			if pv:
+				_v[o] = color
+				_li[o] = li
+			if pp:
+				_p[o] = priority
+			if pc:
+				_c[o] = control
 	else:
 		var fraction = dx - (dy >> 1)
 		while top != bottom:
@@ -472,21 +556,14 @@ func _draw_line(x0: int, y0: int, x1: int, y1: int, color: int, priority: int, c
 				fraction -= dy
 			top += stepy
 			fraction += dx
-			_put(left, top, m, color, priority, control)
-
-## The visible EGA color of a visual pixel (one of its two dither colors)
-func _ega_at(x: int, y: int) -> int:
-	var c = _v[y * SCREEN_W + x]
-	if (x ^ y) & 1:
-		return (c ^ (c >> 4)) & 0x0F
-	return c & 0x0F
-
-func _match(x: int, y: int, match_mask: int, s_color: int, s_pri: int, s_ctl: int) -> bool:
-	if match_mask == MASK_VISUAL:
-		return _ega_at(x, y) == s_color
-	if match_mask == MASK_PRIORITY:
-		return _p[y * SCREEN_W + x] == s_pri
-	return _c[y * SCREEN_W + x] == s_ctl
+			o = top * SCREEN_W + left
+			if pv:
+				_v[o] = color
+				_li[o] = li
+			if pp:
+				_p[o] = priority
+			if pc:
+				_c[o] = control
 
 ## GfxPicture::vectorFloodFill; x, y in picture coordinates
 func _flood_fill(x: int, y: int, color: int, priority: int, control: int) -> void:
@@ -518,44 +595,101 @@ func _flood_fill(x: int, y: int, color: int, priority: int, control: int) -> voi
 		screen_mask &= ~MASK_CONTROL
 	if screen_mask == 0:
 		return
-	var match_mask = MASK_VISUAL if screen_mask & MASK_VISUAL else (MASK_PRIORITY if screen_mask & MASK_PRIORITY else MASK_CONTROL)
-	var border_left = 0
+	# What is matched (vectorIsFillMatch): the visible visual color (mode 0;
+	# a pixel shows its second dither color where screen x ^ y is odd),
+	# priority (1) or control (2). The loops below test and write pixels
+	# inline: function calls per pixel made fills several times slower.
+	var mode = 0 if screen_mask & MASK_VISUAL else (1 if screen_mask & MASK_PRIORITY else 2)
+	var put_v = screen_mask & MASK_VISUAL
+	var put_p = screen_mask & MASK_PRIORITY
+	var put_c = screen_mask & MASK_CONTROL
+	var li = _cur_line
 	var border_top = PORT_TOP
 	var border_right = SCREEN_W - 1
 	var border_bottom = PORT_TOP + PIC_H - 1
 	var stack := PackedInt32Array([py * SCREEN_W + px])
+	var b: int
 	while not stack.is_empty():
 		var p = stack[stack.size() - 1]
 		stack.resize(stack.size() - 1)
 		var cy = p / SCREEN_W
 		var cx = p - cy * SCREEN_W
-		if not _match(cx, cy, match_mask, s_color, s_pri, s_ctl):
+		var row = cy * SCREEN_W
+		var odd = cy & 1
+		if mode == 0:
+			b = _v[p]
+			if (((b ^ (b >> 4)) & 0x0F) if (cx & 1) ^ odd else (b & 0x0F)) != s_color:
+				continue
+		elif (_p[p] if mode == 1 else _c[p]) != (s_pri if mode == 1 else s_ctl):
 			continue
-		_put(cx, cy, screen_mask, color, priority, control)
+		if put_v:
+			_v[p] = color
+			_li[p] = li
+		if put_p:
+			_p[p] = priority
+		if put_c:
+			_c[p] = control
+		# Spread left, then right, along the row
 		var to_left = cx
 		var to_right = cx
-		while to_left > border_left and _match(to_left - 1, cy, match_mask, s_color, s_pri, s_ctl):
-			to_left -= 1
-			_put(to_left, cy, screen_mask, color, priority, control)
-		while to_right < border_right and _match(to_right + 1, cy, match_mask, s_color, s_pri, s_ctl):
-			to_right += 1
-			_put(to_right, cy, screen_mask, color, priority, control)
+		for k in 2:
+			var dir = k * 2 - 1
+			var sx = cx
+			while sx + dir >= 0 and sx + dir <= border_right:
+				var o = row + sx + dir
+				if mode == 0:
+					b = _v[o]
+					if (((b ^ (b >> 4)) & 0x0F) if ((sx + dir) & 1) ^ odd else (b & 0x0F)) != s_color:
+						break
+				elif (_p[o] if mode == 1 else _c[o]) != (s_pri if mode == 1 else s_ctl):
+					break
+				sx += dir
+				if put_v:
+					_v[o] = color
+					_li[o] = li
+				if put_p:
+					_p[o] = priority
+				if put_c:
+					_c[o] = control
+			if dir < 0:
+				to_left = sx
+			else:
+				to_right = sx
+		# Seed the rows above and below: one point per run of matching pixels
+		var up = cy > border_top
+		var down = cy < border_bottom
 		var a_set = false
 		var b_set = false
-		while to_left <= to_right:
-			if cy > border_top and _match(to_left, cy - 1, match_mask, s_color, s_pri, s_ctl):
-				if not a_set:
-					stack.push_back((cy - 1) * SCREEN_W + to_left)
-					a_set = true
-			else:
-				a_set = false
-			if cy < border_bottom and _match(to_left, cy + 1, match_mask, s_color, s_pri, s_ctl):
-				if not b_set:
-					stack.push_back((cy + 1) * SCREEN_W + to_left)
-					b_set = true
-			else:
-				b_set = false
-			to_left += 1
+		for sx in range(to_left, to_right + 1):
+			var phase = (sx & 1) ^ odd # the rows above and below have the other phase
+			if up:
+				var o = row - SCREEN_W + sx
+				var ok: bool
+				if mode == 0:
+					b = _v[o]
+					ok = (((b ^ (b >> 4)) & 0x0F) if phase == 0 else (b & 0x0F)) == s_color
+				else:
+					ok = (_p[o] if mode == 1 else _c[o]) == (s_pri if mode == 1 else s_ctl)
+				if ok:
+					if not a_set:
+						stack.push_back(o)
+						a_set = true
+				else:
+					a_set = false
+			if down:
+				var o = row + SCREEN_W + sx
+				var ok: bool
+				if mode == 0:
+					b = _v[o]
+					ok = (((b ^ (b >> 4)) & 0x0F) if phase == 0 else (b & 0x0F)) == s_color
+				else:
+					ok = (_p[o] if mode == 1 else _c[o]) == (s_pri if mode == 1 else s_ctl)
+				if ok:
+					if not b_set:
+						stack.push_back(o)
+						b_set = true
+				else:
+					b_set = false
 
 ## GfxPicture::vectorPattern; x, y in picture coordinates
 func _pattern(x: int, y: int, color: int, priority: int, control: int, code: int, texture: int) -> void:
@@ -603,7 +737,14 @@ func _pattern(x: int, y: int, color: int, priority: int, control: int, code: int
 						on = _texture[tex] != 0
 						tex += 1
 					if on and xx >= 0 and xx < SCREEN_W and yy >= 0 and yy < SCREEN_H:
-						_put(xx, yy, m, color, priority, control)
+						var o = yy * SCREEN_W + xx
+						if m & MASK_VISUAL:
+							_v[o] = color
+							_li[o] = _cur_line
+						if m & MASK_PRIORITY:
+							_p[o] = priority
+						if m & MASK_CONTROL:
+							_c[o] = control
 				bit_no += 1
 				bitmap >>= 1
 
