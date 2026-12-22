@@ -3001,21 +3001,33 @@ func render_screen() -> PackedByteArray:
 		var rep_on = shown_pic_image >= 0 or shown_over_image >= 0
 		var raw: PackedByteArray = shown_raw if (not show_priority_screen and (not shown_hi.is_empty() or rep_on)) else PackedByteArray()
 		var y0 = game_row * 8
+		# Per-pixel tests decided once (calls in the loop cost more than the copy)
+		var use_raw = not raw.is_empty()
+		var use_over = rep_on and not shown_over.is_empty()
+		var mark_hi = shown_pic_image >= 0 or not shown_hi.is_empty()
 		for y in range(SCRIPT_HEIGHT):
 			var sy = y0 + y
 			if sy >= SCREEN_H:
 				break
 			var srow = y * SCRIPT_WIDTH
-			var drow = sy * SCREEN_W
-			for x in range(SCRIPT_WIDTH):
-				var c = src[srow + x]
-				if not raw.is_empty() and raw[srow + x] == c:
-					if rep_on and not shown_over.is_empty() and shown_over[srow + x] != 0:
+			var d = sy * SCREEN_W
+			if not use_raw:
+				for x in range(srow, srow + SCRIPT_WIDTH):
+					var c = src[x]
+					fb[d] = c
+					fb[d + 1] = c
+					d += 2
+				continue
+			for x in range(srow, srow + SCRIPT_WIDTH):
+				var c = src[x]
+				if raw[x] == c:
+					if use_over and shown_over[x] != 0:
 						c += OVERLAY_MARK # drawn by an overlay
-					elif shown_pic_image >= 0 or not shown_hi.is_empty():
+					elif mark_hi:
 						c = HIRES_MARK
-				fb[drow + x * 2] = c
-				fb[drow + x * 2 + 1] = c
+				fb[d] = c
+				fb[d + 1] = c
+				d += 2
 	_update_sprite_mask()
 	# Text cells; sprites shown after the text cover it (text_hidden)
 	var under = fb.duplicate() if _any_text_hidden and gfx_mode else PackedByteArray()

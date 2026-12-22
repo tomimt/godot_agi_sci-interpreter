@@ -278,45 +278,108 @@ func _show_screen(s: Array) -> void:
 ## _show_screen with tags: keeps the pixel counts of each id on display, `out`
 ## and the shown lists
 func _show_tracked(s: Array) -> void:
+	if (s[2] - s[0]) * (s[3] - s[1]) < SPLICE_AREA:
+		_show_tracked_pixels(s)
+	else:
+		_show_tracked_rows(s)
+	if s[1] <= PORT_TOP and s[3] >= H and s[0] <= 0 and s[2] >= W:
+		display_pic = base_pic
+	_update_shown()
+
+## Shows of at least this many pixels copy the buffers by rows (_splice())
+const SPLICE_AREA = 2048
+
+## Small rectangles (cels): pixel by pixel
+func _show_tracked_pixels(s: Array) -> void:
 	for y in range(s[1], s[3]):
 		var o = y * W + s[0]
 		for x in range(s[0], s[2]):
 			var ov = display[o]
 			var nv = vis[o]
 			if ov >= TAG_TEXT:
-				var id = display_obj[o] >> 5
-				var n = _counts.get(id, 0) - 1
-				if n > 0:
-					_counts[id] = n
-				else:
-					_counts.erase(id)
-				if ov & 0xF0 == TAG_TEXT:
-					n = _ink.get(id, 0) - 1
-					if n > 0:
-						_ink[id] = n
-					else:
-						_ink.erase(id)
+				_uncount(o, ov)
 			display[o] = nv
 			display_obj[o] = obj[o]
 			if mixed_colors:
 				display_mix[o * 2] = mix[o * 2]
 				display_mix[o * 2 + 1] = mix[o * 2 + 1]
-			if nv >= TAG_TEXT:
-				var id = obj[o] >> 5
-				_counts[id] = _counts.get(id, 0) + 1
-				if nv & 0xF0 == TAG_TEXT:
-					_ink[id] = _ink.get(id, 0) + 1
 			if nv < TAG_TEXT:
 				out[o] = nv
 				text_mask[o] = 0
 			else:
+				_count(o, nv)
 				out[o] = _out_pixel(o)
 				var t = nv & 0xF0
 				text_mask[o] = 255 if (t == TAG_TEXT or t == TAG_TEXT_BG) and glyphs.has(obj[o] >> 5) else 0
 			o += 1
-	if s[1] <= PORT_TOP and s[3] >= H and s[0] <= 0 and s[2] >= W:
-		display_pic = base_pic
-	_update_shown()
+
+## Large rectangles: the counts first (in the same order as pixel by pixel: the
+## order of _counts and _ink is the order of the shown lists), then the buffers
+## copied by rows, then `out` and text_mask for the text and cel pixels
+func _show_tracked_rows(s: Array) -> void:
+	var tagged := PackedInt32Array()
+	for y in range(s[1], s[3]):
+		var o = y * W + s[0]
+		for x in range(s[0], s[2]):
+			var ov = display[o]
+			var nv = vis[o]
+			if ov >= TAG_TEXT:
+				_uncount(o, ov)
+			if nv >= TAG_TEXT:
+				_count(o, nv)
+				tagged.append(o)
+			o += 1
+	display = _splice(display, vis, s, 1)
+	display_obj = _splice(display_obj, obj, s, 1)
+	if mixed_colors:
+		display_mix = _splice(display_mix, mix, s, 2)
+	out = _splice(out, vis, s, 1)
+	if _zeros.size() != W * H:
+		_zeros.resize(W * H)
+	text_mask = _splice(text_mask, _zeros, s, 1)
+	for o in tagged:
+		out[o] = _out_pixel(o)
+		var t = display[o] & 0xF0
+		if (t == TAG_TEXT or t == TAG_TEXT_BG) and glyphs.has(display_obj[o] >> 5):
+			text_mask[o] = 255
+
+var _zeros := PackedByteArray()
+
+## dst with rectangle s (screen pixels, `stride` entries each) taken from src,
+## copied by rows; dst and src are packed arrays of one type
+static func _splice(dst, src, s: Array, stride: int):
+	var res = dst.slice(0, 0)
+	var prev = 0
+	for y in range(s[1], s[3]):
+		var a = (y * W + s[0]) * stride
+		var b = (y * W + s[2]) * stride
+		res.append_array(dst.slice(prev, a))
+		res.append_array(src.slice(a, b))
+		prev = b
+	res.append_array(dst.slice(prev))
+	return res
+
+## A tagged display pixel (value v) goes: its id's counts drop
+func _uncount(o: int, v: int) -> void:
+	var id = display_obj[o] >> 5
+	var n = _counts.get(id, 0) - 1
+	if n > 0:
+		_counts[id] = n
+	else:
+		_counts.erase(id)
+	if v & 0xF0 == TAG_TEXT:
+		n = _ink.get(id, 0) - 1
+		if n > 0:
+			_ink[id] = n
+		else:
+			_ink.erase(id)
+
+## A tagged pixel (value v, obj entry at o) comes on display
+func _count(o: int, v: int) -> void:
+	var id = obj[o] >> 5
+	_counts[id] = _counts.get(id, 0) + 1
+	if v & 0xF0 == TAG_TEXT:
+		_ink[id] = _ink.get(id, 0) + 1
 
 ## The color shown for display pixel o
 func _out_pixel(o: int) -> int:
@@ -1740,3 +1803,4 @@ func display_image(palette: Array) -> Image:
 		rgb[i * 3 + 2] = lut[o + 2]
 	display_mutex.unlock()
 	return Image.create_from_data(W, H, false, Image.FORMAT_RGB8, rgb)
+

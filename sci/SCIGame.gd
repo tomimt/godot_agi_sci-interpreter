@@ -418,8 +418,16 @@ func _update_sprites(cels: Array, disp: PackedByteArray, disp_obj: PackedInt32Ar
 				var o = sy * SCIGfx.W + sx
 				if disp[o] & 0xF0 == SCIGfx.TAG_CEL and disp_obj[o] >> 5 == c.id:
 					mask[y * c.w + x] = 255
-		var m: ShaderMaterial = node.material
-		m.set_shader_parameter("mask_tex", ImageTexture.create_from_image(Image.create_from_data(c.w, c.h, false, Image.FORMAT_R8, mask)))
+		# Each node keeps its mask texture, updated in place while the size stays
+		var mask_img = Image.create_from_data(c.w, c.h, false, Image.FORMAT_R8, mask)
+		var mask_tex: ImageTexture = node.get_meta("mask_tex") if node.has_meta("mask_tex") else null
+		if mask_tex != null and mask_tex.get_size() == Vector2(c.w, c.h):
+			mask_tex.update(mask_img)
+		else:
+			mask_tex = ImageTexture.create_from_image(mask_img)
+			node.set_meta("mask_tex", mask_tex)
+			var m: ShaderMaterial = node.material
+			m.set_shader_parameter("mask_tex", mask_tex)
 		node.position = Vector2(c.x, c.y)
 		node.size = Vector2(c.w, c.h)
 		node.show()

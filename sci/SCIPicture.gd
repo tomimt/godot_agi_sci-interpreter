@@ -784,9 +784,13 @@ func _begin_line(x: int, y: int, color: int) -> void:
 func _add_line_point(x: int, y: int) -> void:
 	if _cur_line == 0:
 		return
-	var pts: PackedVector2Array = polylines[_cur_line - 1].points
+	# Take the points out of the record while appending: an array the record
+	# still holds is copied on each append
+	var rec: Dictionary = polylines[_cur_line - 1]
+	var pts: PackedVector2Array = rec.points
+	rec.points = PackedVector2Array()
 	pts.append(_clamp_point(x, y))
-	polylines[_cur_line - 1].points = pts
+	rec.points = pts
 
 static func _clamp_point(x: int, y: int) -> Vector2:
 	return Vector2(clampi(x, 0, SCREEN_W - 1), clampi(y, 0, PIC_H - 1))
