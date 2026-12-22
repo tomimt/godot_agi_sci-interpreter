@@ -68,7 +68,7 @@ var control_image: Image
 
 # Mouse selection for fill/edge debugging
 var click_log: Array[Dictionary] = []
-var enable_click_logging: bool = true
+var enable_click_logging: bool = false
 var max_log_entries: int = 100
 var highlight_invisible_lines: bool = false  # Debug mode to show invisible lines
 var invisible_line_highlight_color: Color = Color.RED  # Mark invisible lines as red

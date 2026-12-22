@@ -60,7 +60,7 @@ A view holds a character or object with all its animations. A view has one or mo
 2. Untick **Replacement images**, so the export shows the original frames.
 3. Press **F12**.
 
-This saves the view's sprite sheet. The file goes to `%APPDATA%\Godot\app_userdata\AGI_Emulator\screenshots\`, named like `<game>_view_0_sheet_<time>.png`. The path also appears in the browser for a few seconds.
+This saves the view's sprite sheet. The file goes to `%APPDATA%\Godot\app_userdata\AGI-Sci Interpreter\screenshots\`, named like `<game>_view_0_sheet_<time>.png`. The path also appears in the browser for a few seconds.
 
 The template:
 
