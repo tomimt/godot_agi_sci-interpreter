@@ -254,31 +254,56 @@ func _hi_fill(x: int, y: int, color: int) -> void:
 	if seed < 0:
 		return
 
+	# _hi_ok() inlined: hi-res white, and its low-res pixel got the fill's color
+	# or is a line pixel that isn't white
 	var stack := PackedInt32Array([seed])
 	while not stack.is_empty():
 		var p = stack[stack.size() - 1]
 		stack.resize(stack.size() - 1)
 		var py = p / w
 		var px = p - py * w
-		if not _hi_ok(px, py, color):
+		var row = py * w
+		var lrow = _row_of[py]
+		var ci: int
+		var v: int
+		if hi_buf[p] != 15:
+			continue
+		ci = lrow + _col_of[px]
+		v = vis_buf[ci]
+		if v != color and (v == 15 or pixel_mask[ci] != MASK_LINE):
 			continue
 		var lx = px
-		while lx > 0 and _hi_ok(lx - 1, py, color):
+		while lx > 0 and hi_buf[row + lx - 1] == 15:
+			ci = lrow + _col_of[lx - 1]
+			v = vis_buf[ci]
+			if v != color and (v == 15 or pixel_mask[ci] != MASK_LINE):
+				break
 			lx -= 1
 		var rx = px
-		while rx < w - 1 and _hi_ok(rx + 1, py, color):
+		while rx < w - 1 and hi_buf[row + rx + 1] == 15:
+			ci = lrow + _col_of[rx + 1]
+			v = vis_buf[ci]
+			if v != color and (v == 15 or pixel_mask[ci] != MASK_LINE):
+				break
 			rx += 1
-		var row = py * w
 		for i in range(lx, rx + 1):
 			hi_buf[row + i] = color
-		for ny in [py - 1, py + 1]:
+		for k in 2:
+			var ny = py - 1 + k * 2
 			if ny < 0 or ny >= h:
 				continue
+			var nrow = ny * w
+			var nl = _row_of[ny]
 			var in_span = false
 			for i in range(lx, rx + 1):
-				if _hi_ok(i, ny, color):
+				var ok = hi_buf[nrow + i] == 15
+				if ok:
+					ci = nl + _col_of[i]
+					v = vis_buf[ci]
+					ok = v == color or (v != 15 and pixel_mask[ci] == MASK_LINE)
+				if ok:
 					if not in_span:
-						stack.push_back(ny * w + i)
+						stack.push_back(nrow + i)
 						in_span = true
 				else:
 					in_span = false

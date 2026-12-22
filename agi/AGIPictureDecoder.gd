@@ -264,34 +264,60 @@ func _c_fill_check(x: int, y: int) -> bool:
 func _c_fill(x: int, y: int):
 	if not _c_scr_on and not _c_pri_on:
 		return
-	_c_mask_val = MASK_FILL
-	var stack: Array[Vector2i] = [Vector2i(x, y)]
+	# _c_fill_check() and _c_put() inlined (calls per pixel cost more than the
+	# work): the fill spreads over visual white (on_vis) or priority red, and
+	# writes what _c_put() would. Subclass _c_put() hooks don't act on fills.
+	var on_vis: bool
+	if _c_scr_on and _c_scr_color != 15:
+		on_vis = true
+	elif _c_pri_on and not _c_scr_on and _c_pri_color != 4:
+		on_vis = false
+	else:
+		return # _c_fill_check() is false everywhere
+	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
+		return
+	var scr_on = _c_scr_on
+	var pri_on = _c_pri_on
+	var scr_color = _c_scr_color
+	var pri_color = _c_pri_color
+	var mask_size = pixel_mask.size()
+	var stack := PackedInt32Array([y * WIDTH + x])
 	while not stack.is_empty():
-		var p = stack.pop_back()
-		if not _c_fill_check(p.x, p.y):
+		var p = stack[stack.size() - 1]
+		stack.resize(stack.size() - 1)
+		var py = p / WIDTH
+		var row = py * WIDTH
+		if (vis_buf[p] != 15) if on_vis else (pri_buf[p] != 4):
 			continue
-		var c = p.x - 1
-		while _c_fill_check(c, p.y):
+		var c = p - row - 1
+		while c >= 0 and ((vis_buf[row + c] == 15) if on_vis else (pri_buf[row + c] == 4)):
 			c -= 1
 		c += 1
 		var span_up = true
 		var span_down = true
-		while _c_fill_check(c, p.y):
-			_c_put(c, p.y)
-			if _c_fill_check(c, p.y - 1):
+		while c < WIDTH:
+			var o = row + c
+			if (vis_buf[o] != 15) if on_vis else (pri_buf[o] != 4):
+				break
+			if scr_on:
+				vis_buf[o] = scr_color
+			if pri_on:
+				pri_buf[o] = pri_color
+			if o < mask_size:
+				pixel_mask[o] = MASK_FILL
+			if py > 0 and ((vis_buf[o - WIDTH] == 15) if on_vis else (pri_buf[o - WIDTH] == 4)):
 				if span_up:
-					stack.push_back(Vector2i(c, p.y - 1))
+					stack.push_back(o - WIDTH)
 					span_up = false
 			else:
 				span_up = true
-			if _c_fill_check(c, p.y + 1):
+			if py < HEIGHT - 1 and ((vis_buf[o + WIDTH] == 15) if on_vis else (pri_buf[o + WIDTH] == 4)):
 				if span_down:
-					stack.push_back(Vector2i(c, p.y + 1))
+					stack.push_back(o + WIDTH)
 					span_down = false
 			else:
 				span_down = true
 			c += 1
-	_c_mask_val = MASK_LINE
 
 func _c_plot_brush():
 	while true:
