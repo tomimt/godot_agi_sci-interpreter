@@ -15,7 +15,8 @@ const DIRECTION_KEYS = [0x4800, 0x5000, 0x4B00, 0x4D00, 0x4700, 0x4900, 0x4F00, 
 
 ## Pixels of 16 or more are bare picture pixels (SCIGfx.TAG_PIC): with a
 ## replacement image (use_rep) they take its color, the image covering the
-## picture area (rows 10-199), unless an overlay drew them (mix_tex green); with
+## picture area (rows 10-199), unless an overlay drew them (mix_tex green, 1 of
+## 255: compare it as a byte); with
 ## mixed colors (use_mix) the mixed color of their pair (mix_tex red, an index
 ## into mix_pal)
 const PALETTE_SHADER = """
@@ -29,7 +30,7 @@ uniform bool use_mix = false;
 void fragment() {
 	int i = int(texture(TEXTURE, UV).r * 255.0 + 0.5);
 	vec2 m = use_mix ? texture(mix_tex, UV).rg : vec2(0.0);
-	if (i >= 16 && use_rep && m.g < 0.5) {
+	if (i >= 16 && use_rep && m.g * 255.0 < 0.5) {
 		COLOR = vec4(texture(rep_tex, vec2(UV.x, (UV.y - 0.05) / 0.95)).rgb, 1.0);
 	} else if (i >= 16 && use_mix) {
 		COLOR = texelFetch(mix_pal, ivec2(int(m.r * 255.0 + 0.5), 0), 0);
