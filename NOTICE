@@ -1,0 +1,37 @@
+AGI-Sci Interpreter
+Copyright (C) 2026 tomimt
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License (LICENSE) for
+more details.
+
+
+Third-party code
+----------------
+
+ScummVM (https://www.scummvm.org/), GPL-2.0-or-later
+  Many parts of this program are ports of ScummVM's AGI, ADL and SCI engines
+  to GDScript (each file names the ScummVM sources it follows), and
+  sci/SCIMt32Gm.gd is generated from ScummVM's map-mt32-to-gm.h.
+  Copyright (C) ScummVM Team and contributors.
+
+font8x8_basic by Daniel Hepper, public domain
+  The 8x8 bitmap font in agi/AGIFont.gd.
+
+Godot Engine (https://godotengine.org/), MIT license
+  Exported builds contain the Godot Engine. Its license and the licenses of
+  its third-party components must be shipped with them: see
+  https://godotengine.org/license/
+
+
+Game data
+---------
+
+No game data is included. Sierra's games and their files are copyrighted by
+their owners and are not covered by this license; use your own copies.
