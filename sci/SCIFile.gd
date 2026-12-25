@@ -1,11 +1,13 @@
 class_name SCIFile
 extends RefCounted
 ## SCI0 file kernel functions: FOpen/FPuts/FGets/FClose for the games' own
-## files, and SaveGame/RestoreGame/GetSaveFiles/CheckSaveGame/RestartGame
-## (ScummVM engines/sci/engine/kfile.cpp, file.cpp).
+## files, SCI01's FileIO, and SaveGame/RestoreGame/GetSaveFiles/CheckSaveGame/
+## RestartGame (ScummVM engines/sci/engine/kfile.cpp, file.cpp).
 ##
 ## Files and saved games live in user://saves/sci_<game>/. A file the game
-## opens for reading is looked for there first, then in the game folder.
+## opens for reading is looked for there first, then in the game folder, then
+## in the other SCI games' save folders (Quest for Glory imports the hero file
+## the previous game exported).
 ## A saved game (slotN.sav, compressed) holds a header {version, desc, game,
 ## time} and the state: SCIVM.save_state() (the heap and its bookkeeping) plus
 ## SCIKernel.save_state() (picture, priority bands, sounds, menus, synonyms).
@@ -22,6 +24,7 @@ var vm: SCIVM
 var kernel
 var _files := {} # handle -> {data: PackedByteArray, pos, out: FileAccess}
 var _next_handle := 1
+var _found: PackedStringArray = [] # FileIO FindFirst/FindNext: names still to give
 
 func _init(machine: SCIVM, k) -> void:
 	vm = machine
@@ -44,15 +47,15 @@ static func _plain_name(s: String) -> String:
 
 ## FOpen(name, mode): a handle, or FFFFh. Mode 1 reads, 0 and 2 (re)create.
 func kFOpen(a: Array) -> int:
-	var name = _plain_name(vm.read_str(a[0]))
-	var mode = a[1] if a.size() > 1 else MODE_OPEN_OR_FAIL
+	return _open(vm.read_str(a[0]), a[1] if a.size() > 1 else MODE_OPEN_OR_FAIL)
+
+func _open(game_name: String, mode: int) -> int:
+	var name = _plain_name(game_name)
 	if name == "":
 		return SIGNAL
 	var f = {"data": PackedByteArray(), "pos": 0, "out": null}
 	if mode == MODE_OPEN_OR_FAIL:
-		var path = save_dir().path_join(name)
-		if not FileAccess.file_exists(path):
-			path = _game_file(name)
+		var path = _find_file(name)
 		if path == "":
 			return SIGNAL
 		f.data = FileAccess.get_file_as_bytes(path)
@@ -64,6 +67,28 @@ func kFOpen(a: Array) -> int:
 	_next_handle += 1
 	_files[h] = f
 	return h
+
+## Where a file the game reads is: its save folder, the game folder, or
+## another SCI game's save folder (newest first); "" if nowhere
+func _find_file(name: String) -> String:
+	var path = save_dir().path_join(name)
+	if FileAccess.file_exists(path):
+		return path
+	path = _game_file(name)
+	if path != "":
+		return path
+	var best = ""
+	var best_time = -1
+	var d = DirAccess.open("user://saves")
+	if d:
+		for sub in d.get_directories():
+			if not sub.begins_with("sci_"):
+				continue
+			var p = "user://saves".path_join(sub).path_join(name)
+			if FileAccess.file_exists(p) and FileAccess.get_modified_time(p) > best_time:
+				best = p
+				best_time = FileAccess.get_modified_time(p)
+	return best
 
 ## The game folder's file with this name, any case, or ""
 func _game_file(name: String) -> String:
@@ -112,6 +137,97 @@ func kFGets(a: Array) -> int:
 		line.resize(n - 1)
 	vm.write_bytes(buf, line)
 	return buf if n > 0 else 0
+
+# --- FileIO (SCI01; ScummVM kFileIO subops 0-10) ---------------------------------
+
+func kFileIO(a: Array) -> int:
+	if a.is_empty():
+		return vm.acc
+	var arg = func(i): return a[i] if i < a.size() else 0
+	match a[0]:
+		0: # open (name, mode)
+			return _open(vm.read_str(arg.call(1)), arg.call(2))
+		1: # close (handle)
+			if not _files.has(arg.call(1)):
+				return 0
+			kFClose([arg.call(1)])
+			return 1
+		2: # read raw (handle, dest, size): bytes read
+			var f = _files.get(arg.call(1))
+			if f == null or f.out:
+				return 0
+			var n = mini(arg.call(3), f.data.size() - f.pos)
+			if n <= 0:
+				return 0
+			vm.write_bytes(arg.call(2), f.data.slice(f.pos, f.pos + n), false)
+			f.pos += n
+			return n
+		3: # write raw (handle, source, size): bytes written
+			var f = _files.get(arg.call(1))
+			if f == null or not f.out:
+				return 0
+			var src = arg.call(2)
+			var n = mini(arg.call(3), SCIVM.HEAP_END - src)
+			f.out.store_buffer(vm.heap.slice(src, src + n))
+			return n
+		4: # unlink (name)
+			var name = _plain_name(vm.read_str(arg.call(1)))
+			var path = save_dir().path_join(name)
+			return 1 if name != "" and FileAccess.file_exists(path) and DirAccess.remove_absolute(path) == OK else 0
+		5: # read string (buffer, size, handle)
+			return kFGets([arg.call(1), arg.call(2), arg.call(3)])
+		6: # write string (handle, string): bytes written
+			var f = _files.get(arg.call(1))
+			if f == null or not f.out:
+				return 0
+			var b = vm.read_bytes(arg.call(2))
+			f.out.store_buffer(b)
+			return b.size()
+		7: # seek (handle, offset, whence 0 start / 1 current / 2 end)
+			var f = _files.get(arg.call(1))
+			if f == null:
+				return SIGNAL
+			var off = arg.call(2)
+			if off >= 0x8000:
+				off -= 0x10000
+			if f.out:
+				f.out.seek(maxi(0, [0, f.out.get_position(), f.out.get_length()][clampi(arg.call(3), 0, 2)] + off))
+			else:
+				var base = [0, f.pos, f.data.size()][clampi(arg.call(3), 0, 2)]
+				f.pos = clampi(base + off, 0, f.data.size())
+			return 1
+		8: # find first (mask, buffer, attributes): the buffer, or 0
+			_found = _list_files(vm.read_str(arg.call(1)))
+			return _next_found(arg.call(2))
+		9: # find next (buffer)
+			return _next_found(arg.call(1))
+		10: # exists (name)
+			var name = _plain_name(vm.read_str(arg.call(1)))
+			return 1 if name != "" and _find_file(name) != "" else 0
+	printerr("[SCI] FileIO subfunction %d isn't supported" % a[0])
+	return vm.acc
+
+## The save folder's files matching a DOS mask (case ignored), sorted
+func _list_files(mask: String) -> PackedStringArray:
+	mask = _plain_name(mask)
+	if mask == "" or mask == "*.*":
+		mask = "*"
+	var out := PackedStringArray()
+	var d = DirAccess.open(save_dir())
+	if d:
+		for f in d.get_files():
+			if f.to_lower().matchn(mask):
+				out.append(f)
+	out.sort()
+	return out
+
+func _next_found(buf: int) -> int:
+	if _found.is_empty():
+		return 0
+	var name = _found[0].left(12)
+	_found.remove_at(0)
+	vm.write_bytes(buf, name.to_ascii_buffer())
+	return buf
 
 # --- saved games ----------------------------------------------------------------------
 

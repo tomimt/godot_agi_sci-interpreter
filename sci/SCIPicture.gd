@@ -94,6 +94,9 @@ var _p := PackedByteArray()
 var _c := PackedByteArray()
 var _li := PackedInt32Array()
 var _cur_line := 0
+## The priority bands the last picture set (extended op 8, SCI01): the first
+## row of each of priorities 1 to 14, or empty. SCIGfx applies them.
+var priority_table := PackedByteArray()
 var _palette_base := 0 # 40 * the EGA palette kDrawPic picked
 
 static func _init_texture() -> void:
@@ -114,6 +117,7 @@ func decode(data: PackedByteArray) -> bool:
 	_li = PackedInt32Array(); _li.resize(n)
 	polylines = []
 	_cur_line = 0
+	priority_table = PackedByteArray()
 	var ok = _draw_vector_data(data)
 	raw = _v.slice(PORT_TOP * SCREEN_W)
 	line_id = _li.slice(PORT_TOP * SCREEN_W)
@@ -143,6 +147,7 @@ func draw_on(data: PackedByteArray, v: PackedByteArray, p: PackedByteArray, c: P
 	polylines = []
 	_cur_line = 0
 	_palette_base = clampi(palette_no, 0, 3) * 40
+	priority_table = PackedByteArray()
 	var ok = _draw_vector_data(data)
 	_palette_base = 0
 	raw = _v.slice(PORT_TOP * SCREEN_W)
@@ -446,6 +451,17 @@ func _draw_vector_data(data: PackedByteArray) -> bool:
 					2: pos += 41 # mono
 					3, 5: pos += 1
 					4, 6: pass
+					7: # embedded cel (SCI01)
+						if pos + 5 > size: return false
+						xy = _abs_coords(data, pos); pos += 3
+						var cel_size = data.decode_u16(pos)
+						pos += 2
+						_draw_embedded_cel(data, pos, xy.x, xy.y, priority)
+						pos += cel_size
+					8: # priority bands (SCI01)
+						if pos + 14 > size: return false
+						priority_table = data.slice(pos, pos + 14)
+						pos += 14
 					_:
 						printerr("[SCI] Unsupported extended picture op %d" % xop)
 						return false
@@ -455,6 +471,51 @@ func _draw_vector_data(data: PackedByteArray) -> bool:
 				printerr("[SCI] Unsupported picture op %X at %d" % [op, pos - 1])
 				return false
 	return false
+
+## An EGA cel inside the picture (ScummVM GfxPicture::drawCelData with isEGA):
+## u16 width, u16 height, displacement, clear color, then (from byte 8) RLE
+## bytes, run << 4 | color. With a priority below 16 a pixel is drawn where it
+## isn't behind the priority screen, and sets it; otherwise visual only.
+func _draw_embedded_cel(data: PackedByteArray, at: int, cx: int, cy: int, priority: int) -> void:
+	if at + 8 > data.size():
+		return
+	var w = data.decode_u16(at)
+	var h = data.decode_u16(at + 2)
+	var clear = data[at + 6]
+	var n = w * h
+	if w == 0 or h == 0 or n > SCREEN_W * SCREEN_H:
+		return
+	var pix := PackedByteArray()
+	pix.resize(n)
+	var p = at + 8
+	var i = 0
+	while i < n and p < data.size():
+		var b = data[p]
+		p += 1
+		var c = b & 0x0F
+		for k in mini(b >> 4, n - i):
+			pix[i + k] = c
+		i += b >> 4
+	var use_pri = priority < 16
+	var top = cy + PORT_TOP
+	for yy in h:
+		var y = top + yy
+		if y >= SCREEN_H:
+			break
+		for xx in w:
+			var x = cx + xx
+			if x >= SCREEN_W:
+				break
+			var c = pix[yy * w + xx]
+			if c == clear:
+				continue
+			var o = y * SCREEN_W + x
+			if use_pri:
+				if priority < _p[o]:
+					continue
+				_p[o] = priority
+			_v[o] = c # a plain color (only dithered pairs use the high nibble)
+			_li[o] = 0
 
 static func _abs_coords(data: PackedByteArray, pos: int) -> Vector2i:
 	var b = data[pos]

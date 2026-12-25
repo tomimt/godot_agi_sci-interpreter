@@ -5,7 +5,9 @@ extends AGIResources
 ## lists every resource as 6 bytes, u16 (type << 11 | number) and u32
 ## (volume << 26 | offset), ending with FF FF FF FF FF FF. Each RESOURCE.00n
 ## entry starts with u16 id, u16 packed size + 4, u16 unpacked size and u16
-## compression (0 none, 1 LZW, 2 Huffman), then the data.
+## compression (0 none, 1 LZW, 2 Huffman), then the data. Late SCI0 games such
+## as Quest for Glory 2 number them as SCI01 does (1 Huffman, 2 LZW1, 3 and 4
+## LZW1 with view/picture reordering, not supported); `_detect_sci01()` decides.
 ##
 ## It extends AGIResources for the parts the browser shares with AGI games: the
 ## replacement images (hr_views) and the decoded view format {loops: [[{w, h, key,
@@ -27,6 +29,7 @@ var _text_cache := {} # text resource number -> Array of PackedByteArray
 var _map := {} # type -> {number: Vector2i(volume, offset)}
 var _vol_names := {} # volume number -> file name
 var _vol_shift := 26
+var _sci01 := false # compression numbered as SCI01: 1 Huffman, 2 LZW1
 
 func open(dir: String) -> bool:
 	game_dir = dir
@@ -62,6 +65,7 @@ func open(dir: String) -> bool:
 		_map = _parse_map(data, shift)
 		if _check_map():
 			break
+	_sci01 = _detect_sci01()
 	pic_dir = _dir_array(TYPE_PIC)
 	view_dir = _dir_array(TYPE_VIEW)
 	logic_dir = [null]
@@ -118,6 +122,31 @@ func _check_map() -> bool:
 				return true
 	return checked > 0
 
+## Does the game number compression methods as SCI01 (1 Huffman, 2 LZW1)?
+## Methods 3 and 4 exist only there; otherwise the first resource packed with
+## method 2 tells: LZW1 data has its end code right after the last byte.
+## (Huffman can't be tested by size, it fills the output from any bytes.)
+func _detect_sci01() -> bool:
+	var probe = null
+	for type in _map:
+		for nr in _map[type]:
+			var e: Vector2i = _map[type][nr]
+			var vol = _volume_bytes(e.x)
+			if vol.size() < e.y + 8:
+				continue
+			var m = vol.decode_u16(e.y + 6)
+			if m == 3 or m == 4:
+				return true
+			if m == 2 and probe == null:
+				probe = e
+	if probe == null:
+		return false
+	var vol = _volume_bytes(probe.x)
+	var p: int = probe.y
+	var unpacked = vol.decode_u16(p + 4)
+	var src = vol.slice(p + 8, mini(vol.size(), p + 8 + maxi(0, vol.decode_u16(p + 2) - 4)))
+	return lzw1(src, unpacked, true).size() == unpacked
+
 func _dir_array(type: int) -> Array:
 	var entries: Dictionary = _map.get(type, {})
 	var arr = []
@@ -151,14 +180,21 @@ func read_sci(type: int, nr: int) -> PackedByteArray:
 	var unpacked = vol.decode_u16(p + 4)
 	var method = vol.decode_u16(p + 6)
 	var src = vol.slice(p + 8, mini(vol.size(), p + 8 + maxi(0, packed)))
-	match method:
-		0:
-			return src
-		1:
-			return lzw_sci0(src, unpacked)
-		2:
-			return huffman(src, unpacked)
-	printerr("[SCI] Resource %d.%d uses compression %d, which isn't supported (SCI0 only)" % [type, nr, method])
+	if method == 0:
+		return src
+	if _sci01:
+		match method:
+			1:
+				return huffman(src, unpacked)
+			2:
+				return lzw1(src, unpacked)
+	else:
+		match method:
+			1:
+				return lzw_sci0(src, unpacked)
+			2:
+				return huffman(src, unpacked)
+	printerr("[SCI] Resource %d.%d uses compression %d, which isn't supported" % [type, nr, method])
 	return PackedByteArray()
 
 ## SCI0 LZW (ScummVM DecompressorLZW::unpackLZW with kCompLZW): codes LSB
@@ -216,6 +252,88 @@ static func lzw_sci0(src: PackedByteArray, out_len: int) -> PackedByteArray:
 		out.resize(wrote)
 	return out
 
+## SCI01 LZW1 (ScummVM DecompressorLZW::unpackLZW1, Carl Muckenhoupt's
+## COMP3): codes MSB first, 9 to 12 bits, 256 resets, 257 ends; each new token
+## is the previous code plus the first byte of this one, unwound through a stack.
+## With check_end, returns nothing unless the end code follows the output.
+static func lzw1(src: PackedByteArray, out_len: int, check_end := false) -> PackedByteArray:
+	var out := PackedByteArray()
+	out.resize(out_len)
+	var wrote = 0
+	var pos = 0
+	var bits = 0
+	var nbits = 0
+	var numbits = 9
+	var curtoken = 0x102
+	var endtoken = 0x1FF
+	var t_data := PackedByteArray()
+	t_data.resize(0x1004)
+	var t_next := PackedInt32Array()
+	t_next.resize(0x1004)
+	var stak := PackedByteArray()
+	stak.resize(0x1014)
+	var sp = 0
+	var lastbits = 0
+	var lastchar = 0
+	var started = false
+	while wrote < out_len or check_end:
+		while nbits < numbits:
+			bits = (bits << 8) | (src[pos] if pos < src.size() else 0)
+			pos += 1
+			nbits += 8
+		if pos > src.size() + 2:
+			break
+		nbits -= numbits
+		var code = (bits >> nbits) & ((1 << numbits) - 1)
+		bits &= (1 << nbits) - 1
+		if wrote >= out_len:
+			return out if code == 0x101 else PackedByteArray()
+		if code == 0x101:
+			break
+		if not started:
+			out[wrote] = code & 0xFF
+			wrote += 1
+			lastbits = code
+			lastchar = code & 0xFF
+			started = true
+			continue
+		if code == 0x100:
+			numbits = 9
+			curtoken = 0x102
+			endtoken = 0x1FF
+			started = false
+			continue
+		var token = code
+		if token >= curtoken:
+			token = lastbits
+			stak[sp] = lastchar
+			sp += 1
+		while token > 0xFF and token < 0x1004 and sp < 0x1013:
+			stak[sp] = t_data[token]
+			sp += 1
+			token = t_next[token]
+		lastchar = token & 0xFF
+		stak[sp] = lastchar
+		sp += 1
+		while sp > 0 and wrote < out_len:
+			sp -= 1
+			out[wrote] = stak[sp]
+			wrote += 1
+		sp = 0
+		if curtoken <= endtoken:
+			t_data[curtoken] = lastchar
+			t_next[curtoken] = lastbits
+			curtoken += 1
+			if curtoken == endtoken and numbits < 12:
+				numbits += 1
+				endtoken = (endtoken << 1) + 1
+		lastbits = code
+	if check_end:
+		return PackedByteArray()
+	if wrote < out_len:
+		out.resize(wrote)
+	return out
+
 ## SCI0 Huffman (ScummVM DecompressorHuffman): a node table, bits MSB first
 static func huffman(src: PackedByteArray, out_len: int) -> PackedByteArray:
 	var out := PackedByteArray()
@@ -260,6 +378,8 @@ static func huffman(src: PackedByteArray, out_len: int) -> PackedByteArray:
 					break
 			else:
 				next = nodes[n + 1] >> 4
+			if next == 0:
+				return out # a node pointing at itself: not Huffman data
 			n += next * 2
 		if c == terminator:
 			break
@@ -296,6 +416,19 @@ func vocab_names(nr: int) -> PackedStringArray:
 		if off + 2 + n > d.size() or n > 64:
 			break
 		out.append(d.slice(off + 2, off + 2 + n).get_string_from_ascii())
+	if out.is_empty() or out.size() < count / 2:
+		return _zero_terminated_names(d)
+	return out
+
+## Late SCI0 games (Quest for Glory 2) keep kernel names in vocab 999 as plain
+## zero-terminated strings, with no count or offsets.
+func _zero_terminated_names(d: PackedByteArray) -> PackedStringArray:
+	var out := PackedStringArray()
+	var start = 0
+	for i in d.size():
+		if d[i] == 0:
+			out.append(d.slice(start, i).get_string_from_ascii())
+			start = i + 1
 	return out
 
 ## A text resource's strings (raw bytes, without the terminating zero)
@@ -331,6 +464,10 @@ func get_view_data(nr: int) -> PackedByteArray:
 ## palette offset, then u16 loop offsets. A loop is u16 cel count, u16, u16 cel
 ## offsets; a cel is u16 width, u16 height, s8 x shift, u8 y shift, u8
 ## transparent color, then RLE bytes (count << 4 | color) over the whole cel.
+## A palette offset other than 0 and 100h points at eight 16-byte EGA color
+## maps (`ega_maps`, left out when all are straight), which SCI01 games pick
+## with an object's palette property (Quest for Glory 2 fades the blinds of its
+## hero selection with them).
 func get_view(nr: int) -> Dictionary:
 	if _view_cache.has(nr):
 		return _view_cache[nr]
@@ -359,6 +496,13 @@ func get_view(nr: int) -> Dictionary:
 			cels.append(_decode_sci_cel(data, cel_off, mirrored))
 		loops.append(cels)
 	var view = {"loops": loops, "description": ""}
+	var po = data.decode_u16(6)
+	if po != 0 and po != 0x100 and po + 128 <= data.size():
+		var maps = data.slice(po, po + 128)
+		for i in 128:
+			if maps[i] != i & 15:
+				view["ega_maps"] = maps
+				break
 	_view_cache[nr] = view
 	return view
 

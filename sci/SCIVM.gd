@@ -19,12 +19,24 @@ extends RefCounted
 ## class addresses on load. Class blocks follow the values with N property
 ## selector ids. The function area: u16 count before it, then count selector
 ## ids, a 0 word and count code offsets (script-relative).
+##
+## SCI01 games (Quest for Glory 2) split scripts, as Sierra's SCI01 interpreter
+## did to save heap: the script image goes to a code area past the 64 KB heap
+## (CODE_START up, `heap` grows as needed, _cfree/_csizes), and only its data
+## blocks (objects, classes, strings, said specs, locals) are copied into the
+## heap. `map` gives where each script offset went (_addr()). Nothing in 16-bit
+## memory points at code, so code addresses are only in pc, method and export
+## tables; lofsa/lofss turn their pc-relative result into the heap copy.
 
 const STACK_BASE = 0x0400
 const STACK_END = 0x1C00
 const HEAP_START = 0x1C00
 const HEAP_END = 0x10000
 const TEXT_REF_LIMIT = 1000
+const CODE_START = HEAP_END
+const CODE_MAX = 0x1000000
+## Script blocks copied into the heap when scripts are split
+const DATA_BLOCKS = [1, 4, 5, 6, 9, 10]
 
 const INFO_CLASS = 0x8000
 const INFO_CLONE = 0x0001
@@ -74,6 +86,11 @@ var trace := false
 # heap allocator: free blocks [addr, size] sorted by address
 var _free: Array = []
 var _sizes := {}
+# code area allocator (split scripts): free blocks [addr, size] and sizes
+var _cfree: Array = [[CODE_START, CODE_MAX - CODE_START]]
+var _csizes := {}
+## Scripts are split into code and heap data (SCI01 interpreters)
+var split_scripts := false
 
 func _init(resources: SCIResources) -> void:
 	res = resources
@@ -87,13 +104,19 @@ func _init(resources: SCIResources) -> void:
 	# Games call one past vocab 999's list: Joystick in ScummVM's SCI0 table
 	if kernel_names.size() == 113:
 		kernel_names.append("Joystick")
+	# SCI01 lists (Quest for Glory 2) end at ATan; games call Lock, the next
+	# name in ScummVM's table
+	if kernel_names.size() > 0 and kernel_names[kernel_names.size() - 1] == "ATan":
+		kernel_names.append("Lock")
+	split_scripts = kernel_names.has("FileIO")
 	var v996 = res.read_sci(SCIResources.TYPE_VOCAB, 996)
 	var n = v996.size() / 4
 	class_script.resize(n)
 	class_addr.resize(n)
 	for i in n:
 		class_script[i] = v996.decode_u16(i * 4 + 2)
-	print("[SCI] %d selectors, %d kernel functions, %d classes" % [selector_names.size(), kernel_names.size(), n])
+	print("[SCI] %d selectors, %d kernel functions, %d classes%s" % [selector_names.size(), kernel_names.size(), n,
+		", split scripts" if split_scripts else ""])
 
 ## Bind kernel functions: the first object in `providers` with a method k<Name>
 func set_kernel(k, providers: Array = []) -> void:
@@ -131,7 +154,7 @@ func scan_callks(addr: int) -> Array:
 	var out = []
 	var pc = addr
 	var guard = 0
-	while pc < HEAP_END and guard < 4000:
+	while pc < heap.size() - 3 and guard < 4000:
 		var b = heap[pc]
 		if b >> 1 == 0x24:
 			break
@@ -171,39 +194,59 @@ static func s16(v: int) -> int:
 	return ((v & 0xFFFF) ^ 0x8000) - 0x8000
 
 func alloc(size: int) -> int:
+	var a = _take(_free, _sizes, size)
+	if a == 0:
+		printerr("[SCI] Out of heap memory (%d bytes asked)" % size)
+		return 0
+	for k in _sizes[a]:
+		heap[a + k] = 0
+	return a
+
+func release(a: int) -> void:
+	_give(_free, _sizes, a)
+
+## Room in the code area for a split script's image; the heap array grows to hold it
+func _alloc_code(size: int) -> int:
+	var a = _take(_cfree, _csizes, size)
+	if a == 0:
+		printerr("[SCI] Out of code memory (%d bytes asked)" % size)
+		return 0
+	var end = a + _csizes[a]
+	if end > heap.size():
+		heap.resize((end + 0xFFFF) & ~0xFFFF)
+	return a
+
+static func _take(free: Array, sizes: Dictionary, size: int) -> int:
 	size = maxi(2, (size + 1) & ~1)
-	for i in _free.size():
-		var f = _free[i]
+	for i in free.size():
+		var f = free[i]
 		if f[1] >= size:
 			var a: int = f[0]
 			if f[1] == size:
-				_free.remove_at(i)
+				free.remove_at(i)
 			else:
 				f[0] += size
 				f[1] -= size
-			_sizes[a] = size
-			for k in size:
-				heap[a + k] = 0
+			sizes[a] = size
 			return a
-	printerr("[SCI] Out of heap memory (%d bytes asked)" % size)
 	return 0
 
-func release(a: int) -> void:
-	if not _sizes.has(a):
+static func _give(free: Array, sizes: Dictionary, a: int) -> void:
+	if not sizes.has(a):
 		return
-	var size = _sizes[a]
-	_sizes.erase(a)
+	var size = sizes[a]
+	sizes.erase(a)
 	var i = 0
-	while i < _free.size() and _free[i][0] < a:
+	while i < free.size() and free[i][0] < a:
 		i += 1
-	_free.insert(i, [a, size])
+	free.insert(i, [a, size])
 	# merge with the next and the previous block
-	if i + 1 < _free.size() and _free[i][0] + _free[i][1] == _free[i + 1][0]:
-		_free[i][1] += _free[i + 1][1]
-		_free.remove_at(i + 1)
-	if i > 0 and _free[i - 1][0] + _free[i - 1][1] == _free[i][0]:
-		_free[i - 1][1] += _free[i][1]
-		_free.remove_at(i)
+	if i + 1 < free.size() and free[i][0] + free[i][1] == free[i + 1][0]:
+		free[i][1] += free[i + 1][1]
+		free.remove_at(i + 1)
+	if i > 0 and free[i - 1][0] + free[i - 1][1] == free[i][0]:
+		free[i - 1][1] += free[i][1]
+		free.remove_at(i)
 
 func is_allocated(a: int) -> bool:
 	return _sizes.has(a)
@@ -270,14 +313,9 @@ func load_script(nr: int) -> Dictionary:
 	if data.is_empty():
 		printerr("[SCI] Script %d not found" % nr)
 		return {}
-	var base = alloc(data.size())
-	if base == 0:
-		printerr("[SCI] No room for script %d (%d bytes, %d free)" % [nr, data.size(), free_bytes()])
-		return {}
-	for i in data.size():
-		heap[base + i] = data[i]
-	var s = {"nr": nr, "base": base, "size": data.size(), "locals": 0, "nlocals": 0,
-		"exports": PackedInt32Array(), "objs": [], "running": 0, "dispose": false}
+	var s = _place_script(nr, data)
+	if s.is_empty():
+		return s
 	scripts[nr] = s
 	var p = 0
 	var reloc = -1
@@ -291,19 +329,19 @@ func load_script(nr: int) -> Dictionary:
 			break
 		match t:
 			1, 6:
-				objs.append(base + p + 12)
+				objs.append(_addr(s, p + 12))
 			7:
 				var cnt = data.decode_u16(p + 4)
 				for i in cnt:
 					var off = data.decode_u16(p + 6 + i * 2) if p + 8 + i * 2 <= data.size() else 0
-					s.exports.append(base + off if off else 0)
+					s.exports.append(_addr(s, off) if off else 0)
 			3:
 				# synonyms: u16 pairs (word group, replacement group)
 				s["synonyms"] = data.slice(p + 4, p + bs)
 			8:
 				reloc = p
 			10:
-				s.locals = base + p + 4
+				s.locals = _addr(s, p + 4)
 				s.nlocals = (bs - 4) / 2
 		p += bs
 	if reloc >= 0:
@@ -314,7 +352,12 @@ func load_script(nr: int) -> Dictionary:
 				break
 			var off = data.decode_u16(q)
 			if off + 2 <= data.size():
-				ww(base + off, rw(base + off) + base)
+				var at = _addr(s, off)
+				var to = _addr(s, rw(at)) if at < HEAP_END else HEAP_END
+				if to >= HEAP_END:
+					printerr("[SCI] Script %d: relocation at %04X isn't heap data" % [nr, off])
+				else:
+					ww(at, to)
 	# register objects and classes first, so species lookups find them
 	for o in objs:
 		var nvars = rw(o - 2)
@@ -322,7 +365,7 @@ func load_script(nr: int) -> Dictionary:
 		var mc = rw(fa - 2)
 		var methods = {}
 		for i in mc:
-			methods[rw(fa + i * 2)] = base + rw(fa + (mc + 1 + i) * 2)
+			methods[rw(fa + i * 2)] = _addr(s, rw(fa + (mc + 1 + i) * 2))
 		var is_class = rw(o + 4) & INFO_CLASS != 0
 		var oi = {"script": nr, "nvars": nvars, "vars": {}, "methods": methods, "is_class": is_class}
 		if is_class:
@@ -357,6 +400,64 @@ func load_script(nr: int) -> Dictionary:
 				printerr("[SCI] Object %s in script %d has no class" % [obj_name(o), nr])
 	return s
 
+## Copy a script into memory: whole into the heap, or split (code area image,
+## data blocks in the heap). The script dict with base (heap block), cbase
+## (code block or the heap block) and map ([from, to, heap address] per range).
+func _place_script(nr: int, data: PackedByteArray) -> Dictionary:
+	var s = {"nr": nr, "base": 0, "cbase": 0, "map": [], "size": data.size(), "locals": 0, "nlocals": 0,
+		"exports": PackedInt32Array(), "objs": [], "running": 0, "dispose": false}
+	if not split_scripts:
+		var base = alloc(data.size())
+		if base == 0:
+			printerr("[SCI] No room for script %d (%d bytes, %d free)" % [nr, data.size(), free_bytes()])
+			return {}
+		for i in data.size():
+			heap[base + i] = data[i]
+		s.base = base
+		s.cbase = base
+		s.map = [[0, data.size(), base]]
+		return s
+	var ranges = []
+	var dsize = 0
+	var p = 0
+	while p + 4 <= data.size():
+		var t = data.decode_u16(p)
+		var bs = data.decode_u16(p + 2)
+		if t == 0 or bs < 4:
+			break
+		bs = mini(bs, data.size() - p)
+		if t in DATA_BLOCKS:
+			ranges.append([p, p + bs, dsize])
+			dsize += bs
+		p += bs
+	var cbase = _alloc_code(data.size())
+	if cbase == 0:
+		return {}
+	var dbase = 0
+	if dsize > 0:
+		dbase = alloc(dsize)
+		if dbase == 0:
+			printerr("[SCI] No room for script %d (%d bytes of data, %d free)" % [nr, dsize, free_bytes()])
+			_give(_cfree, _csizes, cbase)
+			return {}
+	for i in data.size():
+		heap[cbase + i] = data[i]
+	for r in ranges:
+		r[2] += dbase
+		for i in r[1] - r[0]:
+			heap[r[2] + i] = data[r[0] + i]
+	s.base = dbase
+	s.cbase = cbase
+	s.map = ranges
+	return s
+
+## Where offset `off` of script s is: its heap copy, or else the script image
+func _addr(s: Dictionary, off: int) -> int:
+	for r in s.map:
+		if off >= r[0] and off < r[1]:
+			return r[2] + off - r[0]
+	return s.cbase + off
+
 func unload_script(nr: int) -> void:
 	var s = scripts.get(nr)
 	if s == null or nr == 0:
@@ -384,6 +485,9 @@ func _free_script(s: Dictionary) -> void:
 				class_addr[i] = 0
 	scripts.erase(s.nr)
 	release(s.base)
+	var cb = s.get("cbase", 0)
+	if cb >= CODE_START:
+		_give(_cfree, _csizes, cb)
 
 ## Whether an object other than script s's own (a clone included) has one of s's classes as its class or superclass
 func _inherited_from(s: Dictionary) -> bool:
@@ -542,9 +646,12 @@ func request_abort(kind: int) -> void:
 
 ## An empty heap with no scripts loaded (for a restart)
 func reset_memory() -> void:
+	heap.resize(HEAP_END)
 	heap.fill(0)
 	_free = [[HEAP_START, HEAP_END - HEAP_START]]
 	_sizes = {}
+	_cfree = [[CODE_START, CODE_MAX - CODE_START]]
+	_csizes = {}
 	scripts = {}
 	objects = {}
 	class_addr.fill(0)
@@ -555,6 +662,7 @@ func reset_memory() -> void:
 ## Everything a saved game needs from the VM: the heap and what describes it
 func save_state() -> Dictionary:
 	return {"heap": heap.duplicate(), "free": _free.duplicate(true), "sizes": _sizes.duplicate(),
+		"cfree": _cfree.duplicate(true), "csizes": _csizes.duplicate(),
 		"scripts": scripts.duplicate(true), "objects": objects.duplicate(true),
 		"class_addr": class_addr.duplicate(), "game_object": game_object, "globals": globals}
 
@@ -562,6 +670,8 @@ func load_state(d: Dictionary) -> void:
 	heap = d.heap
 	_free = d.free
 	_sizes = d.sizes
+	_cfree = d.get("cfree", [[CODE_START, CODE_MAX - CODE_START]])
+	_csizes = d.get("csizes", {})
 	scripts = d.scripts
 	objects = d.objects
 	class_addr = d.class_addr
@@ -600,6 +710,8 @@ func _send(lookup_obj: int, self_obj: int, block: int, nwords: int) -> void:
 				if n == 0:
 					acc = rw(r[1])
 				else:
+					if trace:
+						print("%s  %s %s: %d" % [" ".repeat(depth), obj_name(self_obj), sel_name(s), s16(rw(p + 4))])
 					ww(r[1], rw(p + 4))
 			SEL_METHOD:
 				if trace:
@@ -860,8 +972,14 @@ func _execute(pc: int, obj: int, argp: int, argc: int, snr: int) -> void:
 							acc = v
 						else:
 							heap.encode_u16(sp, v); sp += 2
-			0x39: acc = (pc + n) & 0xFFFF
-			0x3A: heap.encode_u16(sp, (pc + n) & 0xFFFF); sp += 2
+			0x39, 0x3A: # lofsa, lofss: in a split script, the heap copy
+				v = pc + n
+				if v >= HEAP_END and scr:
+					v = _addr(scr, v - scr.cbase)
+				if op == 0x39:
+					acc = v & 0xFFFF
+				else:
+					heap.encode_u16(sp, v & 0xFFFF); sp += 2
 			0x3B: heap.encode_u16(sp, 0); sp += 2
 			0x3C: heap.encode_u16(sp, 1); sp += 2
 			0x3D: heap.encode_u16(sp, 2); sp += 2

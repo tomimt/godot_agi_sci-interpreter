@@ -6,14 +6,21 @@ extends RefCounted
 ##
 ## Words come from vocab 000 (each word has a class bit set and a word group),
 ## suffixes from vocab 901, and the grammar from vocab 900, a list of branches
+## (games without vocab 000, such as Quest for Glory 2, use the SCI1 numbers:
+## words 900 with zero-terminated names, grammar 901, suffixes 902; from SCI01
+## on a word may have several [class, group] pairs, in `alts`, and the grammar
+## tries each, as ScummVM's parseGNF)
 ## that is turned into Greibach normal form once (_build_gnf). Parse splits the
 ## input into words, applies synonyms and the pronoun reference, and runs the
 ## GNF rules over the words; the first rule that takes every word writes the
 ## parse tree. Said compiles the game's said spec (a byte string in the
 ## script) into a tree of the same shape and matches the two.
 
-const BRANCH_VOCAB = 900
-const SUFFIX_VOCAB = 901
+var _words_vocab := 0
+var _branch_vocab := 900
+var _suffix_vocab := 901
+## Words are zero-terminated strings after 255 pointers (vocab 900)
+var _sci1_words := false
 
 const CLASS_PRONOUN = 0x08
 const CLASS_NOUN = 0x10
@@ -102,7 +109,8 @@ class RuleList:
 
 var vm: SCIVM
 var valid := false # the vocabulary and grammar loaded
-var words := {} # word -> [class, group]
+var words := {} # word -> [class, group] (the first pair)
+var alts := {} # word -> all its [class, group] pairs, when it has more than one (SCI01)
 var suffixes: Array = [] # [alt suffix, result class, word suffix, class mask]
 var branches: Array = [] # [id, PackedInt32Array data (10)]
 var rules: Array = [] # GNF rules
@@ -138,11 +146,25 @@ func _init(machine: SCIVM) -> void:
 
 func _load_words() -> bool:
 	var d = vm.res.read_sci(SCIResources.TYPE_VOCAB, 0)
-	if d.size() < 52:
+	if d.is_empty():
+		_words_vocab = 900
+		_branch_vocab = 901
+		_suffix_vocab = 902
+		_sci1_words = true
+		d = vm.res.read_sci(SCIResources.TYPE_VOCAB, 900)
+	elif d.size() >= 52:
+		# all alphabet offsets 0: SCI01 words in vocab 000 (ScummVM's "in disguise")
+		_sci1_words = true
+		for i in 26:
+			if d.decode_u16(i * 2) != 0:
+				_sci1_words = false
+				break
+	var multi = vm.split_scripts or _sci1_words
+	var seeker = 510 if _sci1_words else 52
+	if d.size() < seeker:
 		return false
 	var buf = PackedByteArray()
 	buf.resize(256)
-	var seeker = 52
 	while seeker < d.size():
 		var n = d[seeker]
 		seeker += 1
@@ -152,17 +174,26 @@ func _load_words() -> bool:
 				return not words.is_empty()
 			c = d[seeker]
 			seeker += 1
-			buf[n] = c & 0x7f
+			if _sci1_words:
+				if c == 0:
+					break
+				buf[n] = c
+			else:
+				buf[n] = c & 0x7f
 			n += 1
-			if c >= 0x80:
+			if not _sci1_words and c >= 0x80:
 				break
 		if seeker + 3 > d.size():
 			break
-		var w = ""
-		for i in n:
-			w += String.chr(buf[i])
+		var w = buf.slice(0, n).get_string_from_ascii()
 		var b = d[seeker + 1]
-		words[w] = [(d[seeker] << 4) | (b >> 4), d[seeker + 2] | ((b & 0x0f) << 8)]
+		var pair = [(d[seeker] << 4) | (b >> 4), d[seeker + 2] | ((b & 0x0f) << 8)]
+		if multi and words.has(w):
+			if not alts.has(w):
+				alts[w] = [words[w]]
+			alts[w].append(pair)
+		else:
+			words[w] = pair
 		seeker += 3
 	return not words.is_empty()
 
@@ -174,7 +205,7 @@ func _cstr(d: PackedByteArray, p: int) -> String:
 	return s
 
 func _load_suffixes() -> void:
-	var d = vm.res.read_sci(SCIResources.TYPE_VOCAB, SUFFIX_VOCAB)
+	var d = vm.res.read_sci(SCIResources.TYPE_VOCAB, _suffix_vocab)
 	var seeker = 1
 	while seeker < d.size() - 1 and d[seeker + 1] != 0xff:
 		var alt = _cstr(d, seeker)
@@ -196,7 +227,7 @@ func _load_suffixes() -> void:
 		suffixes.append([alt, result_class, word, mask])
 
 func _load_branches() -> bool:
-	var d = vm.res.read_sci(SCIResources.TYPE_VOCAB, BRANCH_VOCAB)
+	var d = vm.res.read_sci(SCIResources.TYPE_VOCAB, _branch_vocab)
 	var n = d.size() / 20
 	for i in n:
 		var b = i * 20
@@ -209,22 +240,33 @@ func _load_branches() -> bool:
 		branches.pop_back()
 	return not branches.is_empty()
 
-## [class, group] of a lowercased word, or [] if it is unknown
+## The [class, group] pairs of a lowercased word (one, or more in SCI01), or [] if it is unknown
 func lookup_word(word: String) -> Array:
 	var temp = word.replace("-", "")
 	if words.has(temp):
-		return words[temp]
+		return _pairs(temp)
 	for s in suffixes:
 		var alt: String = s[0]
 		if alt.length() <= word.length() and word.ends_with(alt):
 			var w2 = word.substr(0, word.length() - alt.length()) + s[2]
-			if words.has(w2) and words[w2][0] & s[3]:
-				return [s[1], words[w2][1]]
+			if words.has(w2):
+				var out = []
+				for p in _pairs(w2):
+					if p[0] & s[3]:
+						out.append([s[1], p[1]])
+				if not out.is_empty():
+					return out
 	if temp.is_valid_int() and int(temp) >= 0:
-		return [CLASS_NOUN << 4, NUMBER_GROUP]
+		return [[CLASS_NOUN << 4, NUMBER_GROUP]]
 	return []
 
-## Split a sentence into words: [[class, group], ...], or the unknown word as a String
+func _pairs(w: String) -> Array:
+	var out = []
+	for p in alts.get(w, [words[w]]):
+		out.append(p.duplicate())
+	return out
+
+## Split a sentence into words, each a list of [class, group] pairs, or the unknown word as a String
 func tokenize(sentence: PackedByteArray):
 	var out = []
 	var cur = ""
@@ -241,7 +283,7 @@ func tokenize(sentence: PackedByteArray):
 				var r = lookup_word(cur)
 				if r.is_empty():
 					return cur
-				out.append(r.duplicate())
+				out.append(r)
 			cur = ""
 		if c == 0:
 			break
@@ -367,7 +409,8 @@ func _parse_gnf(sentence: Array) -> bool:
 		var reduced = RuleList.new()
 		for r in work.rules:
 			if r.specials <= n - wi:
-				reduced.add(_satisfy(r, sentence[wi]))
+				for pair in sentence[wi]:
+					reduced.add(_satisfy(r, pair))
 		if reduced.size() == 0:
 			return false
 		if wi + 1 < n:
@@ -872,13 +915,14 @@ func kParse(a: Array) -> int:
 	if sentence.is_empty():
 		_claim(event, 1)
 		return 0
-	for w in sentence:
-		for s in synonyms:
-			if w[1] == s[0]:
-				w[1] = s[1]
-		if pronoun_ref != 0x1000 and w[0] & (CLASS_PRONOUN << 4):
-			w[0] = CLASS_NOUN << 4
-			w[1] = pronoun_ref
+	for pairs in sentence:
+		for w in pairs:
+			for s in synonyms:
+				if w[1] == s[0]:
+					w[1] = s[1]
+			if pronoun_ref != 0x1000 and w[0] & (CLASS_PRONOUN << 4):
+				w[0] = CLASS_NOUN << 4
+				w[1] = pronoun_ref
 	if not _parse_gnf(sentence):
 		_claim(event, 1)
 		if _sel("syntaxFail") >= 0:

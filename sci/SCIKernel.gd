@@ -12,6 +12,7 @@ var text: SCIText
 var parser: SCIParser
 var menu: SCIMenu
 var file: SCIFile
+var path: SCIPath
 ## Called by Wait with the ticks asked for; returns when the frame is done
 var wait_hook: Callable
 var start_msec := 0
@@ -45,6 +46,10 @@ var cursor_id := -1
 var cursor_serial := 0
 var cursor_warp = null
 
+## kMemorySegment's buffer: data a game keeps across a restart (not saved)
+var memory_segment := PackedByteArray()
+const MEMORY_SEGMENT_MAX = 256
+
 func _init(machine: SCIVM) -> void:
 	vm = machine
 	start_msec = Time.get_ticks_msec()
@@ -55,7 +60,8 @@ func _init(machine: SCIVM) -> void:
 	parser = SCIParser.new(vm)
 	menu = SCIMenu.new(vm, self)
 	file = SCIFile.new(vm, self)
-	vm.set_kernel(self, [self, gfx, sound, text, parser, menu, file])
+	path = SCIPath.new(vm)
+	vm.set_kernel(self, [self, gfx, sound, text, parser, menu, file, path])
 
 # --- saved games and restarts --------------------------------------------------
 
@@ -109,6 +115,100 @@ func kUnLoad(_a: Array) -> int:
 
 func kLock(_a: Array) -> int:
 	return 0
+
+# --- SCI01 additions (ScummVM kmisc.cpp, klists.cpp, kgraphics.cpp) ------------
+
+## Memory(op, ...): 1/2 allocate (size), 3 free, 4 copy (dest, src, size),
+## 5 peek a word, 6 poke a word. Only peek returns something of its own.
+func kMemory(a: Array) -> int:
+	if a.is_empty():
+		return vm.acc
+	match a[0]:
+		1, 2:
+			var n = a[1] if a.size() > 1 else 0
+			var p = vm.alloc(n + 2 + (n & 1))
+			if p == 0:
+				printerr("[SCI] Memory: allocating %d bytes failed" % n)
+			return p
+		3:
+			if a.size() > 1:
+				vm.release(a[1])
+		4:
+			if a.size() > 3:
+				var dest = a[1]
+				var src = a[2]
+				var n = mini(a[3], SCIVM.HEAP_END - maxi(dest, src))
+				if n > 0:
+					var bytes = vm.heap.slice(src, src + n)
+					for i in n:
+						vm.heap[dest + i] = bytes[i]
+		5:
+			return vm.rw(a[1]) if a.size() > 1 else vm.acc
+		6:
+			if a.size() > 2:
+				vm.ww(a[1], a[2])
+	return vm.acc
+
+## MemorySegment(op, address, size): 0 keeps up to 256 bytes (size 0: the
+## string there), 1 copies them back; both return the address
+func kMemorySegment(a: Array) -> int:
+	if a.size() < 2:
+		return vm.acc
+	var addr = a[1]
+	if a[0] == 0:
+		var n = a[2] if a.size() > 2 else 0
+		if n == 0:
+			n = vm.read_bytes(addr).size() + 1
+		n = mini(n, MEMORY_SEGMENT_MAX)
+		memory_segment = vm.heap.slice(addr, mini(addr + n, SCIVM.HEAP_END))
+	else:
+		vm.write_bytes(addr, memory_segment, false)
+	return addr
+
+## Sort(source, dest, order): the source collection's elements, ordered by
+## what `order doit: value` returns (ascending), go into dest's list as new
+## nodes. An empty source leaves dest alone.
+func kSort(a: Array) -> int:
+	if a.size() < 3:
+		return vm.acc
+	var source = a[0]
+	var dest = a[1]
+	var order = a[2]
+	var s_size = vm.sel.get("size", -1)
+	var s_elements = vm.sel.get("elements", -1)
+	var s_doit = vm.sel.get("doit", -1)
+	if s_size < 0 or s_elements < 0 or s_doit < 0:
+		return vm.acc
+	var count = vm.get_prop(source, s_size)
+	if count == 0:
+		return vm.acc
+	var items = []
+	var node = vm.rw(vm.get_prop(source, s_elements)) if vm.get_prop(source, s_elements) else 0
+	while node and items.size() < count:
+		var value = vm.rw(node + 6)
+		items.append({"key": vm.rw(node + 4), "value": value, "order": vm.invoke(order, s_doit, [value])})
+		node = vm.rw(node + 2)
+	items.sort_custom(func(x, y): return x.order < y.order)
+	var out = vm.get_prop(dest, s_elements)
+	if out == 0:
+		out = kNewList([])
+		vm.set_prop(dest, s_elements, out)
+		vm.set_prop(dest, s_size, items.size())
+	for it in items:
+		kAddToEnd([out, kNewNode([it.value, it.key])])
+	return vm.acc
+
+## Palette: EGA games have no palettes to change (ScummVM ignores it below
+## 64 colors)
+func kPalette(_a: Array) -> int:
+	return vm.acc
+
+## CD audio and lip sync: floppy games have none
+func kDoAudio(_a: Array) -> int:
+	return 0
+
+func kDoSync(_a: Array) -> int:
+	return vm.acc
 
 func kFlushResources(_a: Array) -> int:
 	return 0

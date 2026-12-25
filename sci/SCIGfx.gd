@@ -114,6 +114,7 @@ var _bits := {} # handle -> saved screen area
 var _next_bits := 1
 var _old_gfx = null # SCI0 early kDrawPic argument style (detected on first use)
 var _move_count = null # does kDoBresen handle b_movCnt (detected on first use)
+var _kernel_move_done = null # does kDoBresen send moveDone itself (detected on first use)
 var _s := {} # selector name -> id
 
 func _init(machine: SCIVM) -> void:
@@ -141,7 +142,7 @@ func _init(machine: SCIVM) -> void:
 			"underBits", "brLeft", "brTop", "brRight", "brBottom", "illegalBits", "xStep", "yStep",
 			"client", "dx", "dy", "b-i1", "b-i2", "b-di", "b-incr", "b-xAxis", "b-moveCnt",
 			"moveSpeed", "canBeHere", "cantBeHere", "moveDone", "doit", "delete", "overlay", "motionCue",
-			"mover", "heading", "isBlocked", "looper"]:
+			"mover", "heading", "isBlocked", "looper", "xLast", "yLast"]:
 		_s[n] = vm.sel.get(n, -1)
 
 ## Closes every window and forgets saved screen areas (restore, restart)
@@ -213,6 +214,22 @@ func _bands_init(count: int, top: int, bottom: int) -> void:
 	# A bottom of 200 is one past the screen (ScummVM and Sierra adjust it)
 	if pri_bottom == 200:
 		pri_bottom -= 1
+
+## Bands a picture sets itself (SCI01 extended op 8, ScummVM
+## GfxPorts::priorityBandsInit(data)): rows before table[0] get 0, rows from
+## table[i - 1] to before table[i] get i, the rest 14. They stay until another
+## picture sets its own.
+func _bands_from_table(table: PackedByteArray) -> void:
+	_bands.resize(H + 1)
+	var y = 0
+	for i in 14:
+		while y < table[i] and y <= H:
+			_bands[y] = i
+			y += 1
+	while y <= H:
+		_bands[y] = 14
+		y += 1
+	band_count = 14
 
 func coord_to_priority(y: int) -> int:
 	# No test against the top band: Sierra had none (ScummVM, Larry 2's airplane)
@@ -668,15 +685,36 @@ func view_cels(nr: int, loop: int) -> int:
 		return 0
 	return loops[clampi(loop, 0, loops.size() - 1)].size()
 
-## A cel with loop and cel clamped into range (GfxView::getCelInfo), or {}
-func get_cel(nr: int, loop: int, cel: int) -> Dictionary:
-	var loops = res.get_view(nr).get("loops", [])
+## A cel with loop and cel clamped into range (GfxView::getCelInfo), or {}.
+## With palette >= 0 and a view with EGA color maps, the cel's colors go through
+## map `palette` first (GfxView::draw maps before the transparency test, so a
+## color mapped to the clear color isn't drawn); the copy is cached in the view.
+func get_cel(nr: int, loop: int, cel: int, palette := -1) -> Dictionary:
+	var view = res.get_view(nr)
+	var loops = view.get("loops", [])
 	if loops.is_empty():
 		return {}
-	var cels = loops[clampi(loop, 0, loops.size() - 1)]
+	var li = clampi(loop, 0, loops.size() - 1)
+	var cels = loops[li]
 	if cels.is_empty():
 		return {}
-	return cels[clampi(cel, 0, cels.size() - 1)]
+	var ci = clampi(cel, 0, cels.size() - 1)
+	var c = cels[ci]
+	if palette < 0 or not view.has("ega_maps"):
+		return c
+	var m = palette & 7
+	if not view.has("mapped"):
+		view["mapped"] = {}
+	var k = (li << 16) | (ci << 3) | m
+	if view.mapped.has(k):
+		return view.mapped[k]
+	var maps: PackedByteArray = view.ega_maps
+	var pix: PackedByteArray = c.pix.duplicate()
+	for i in pix.size():
+		pix[i] = maps[m * 16 + (pix[i] & 15)]
+	var mc = {"w": c.w, "h": c.h, "key": c.key, "pix": pix, "dx": c.dx, "dy": c.dy}
+	view.mapped[k] = mc
+	return mc
 
 ## GfxView::getCelRect: x is the cel's center, y its bottom line
 func cel_rect(nr: int, loop: int, cel: int, x: int, y: int, z: int) -> Array:
@@ -689,8 +727,8 @@ func cel_rect(nr: int, loop: int, cel: int, x: int, y: int, z: int) -> Array:
 
 ## Draw a cel into rect (its top-left; the size is the cel's) where its priority
 ## is at least the screen's; priority 255 or more draws only the visual screen
-func draw_cel(nr: int, loop: int, cel: int, r: Array, priority: int) -> void:
-	var c = get_cel(nr, loop, cel)
+func draw_cel(nr: int, loop: int, cel: int, r: Array, priority: int, palette := -1) -> void:
+	var c = get_cel(nr, loop, cel, palette)
 	if c.is_empty():
 		return
 	var full = [r[0], r[1], r[0] + c.w, r[1] + c.h]
@@ -1005,6 +1043,8 @@ func draw_picture(nr: int, clear: bool, palette_no: int) -> void:
 	vis = pic.screen_vis()
 	pri = pic.screen_pri()
 	ctl = pic.screen_ctl()
+	if pic.priority_table.size() == 14:
+		_bands_from_table(pic.priority_table)
 	pic_number = nr
 	if clear:
 		base_pic = nr
@@ -1181,7 +1221,8 @@ func kDrawCel(a: Array) -> int:
 		return vm.acc
 	var p = SCIVM.s16(a[5]) if a.size() > 5 else -1
 	var r = [SCIVM.s16(a[3]), SCIVM.s16(a[4]), SCIVM.s16(a[3]) + c.w, SCIVM.s16(a[4]) + c.h]
-	draw_cel(a[0], SCIVM.s16(a[1]), SCIVM.s16(a[2]), r, 255 if p < 0 else p)
+	# SCI01 passes a palette (EGA color map) after the priority
+	draw_cel(a[0], SCIVM.s16(a[1]), SCIVM.s16(a[2]), r, 255 if p < 0 else p, a[6] if a.size() > 6 else -1)
 	if not pic_not_valid:
 		bits_show(r)
 	return vm.acc
@@ -1376,11 +1417,37 @@ func _handles_move_count() -> bool:
 			_move_count = false
 	return _move_count
 
+## Whether DoBresen ends the move itself, as SCI1 EGA's does (ScummVM:
+## SCI_VERSION_1_EGA_ONLY and up): the game's Motion doit is only the DoBresen
+## call (Quest for Glory 2). SCI0's checks the position and sends moveDone
+## itself; there the hero of QFG2's inn walked on the spot forever.
+func _kernel_moves_done() -> bool:
+	if _kernel_move_done == null:
+		_kernel_move_done = false
+		var motion = vm.find_object("Motion")
+		var pc = vm.method_address(motion, "doit") if motion else 0
+		var guard = 0
+		while pc > 0 and pc < vm.heap.size() - 3 and guard < 400:
+			var b = vm.heap[pc]
+			if b >> 1 == 0x24:
+				break
+			pc += 1 + SCIVM.operand_size(b)
+			if b >> 1 == 0x21:
+				var k = vm.heap[pc - 2] if b & 1 else vm.heap.decode_u16(pc - 3)
+				if k < vm.kernel_names.size() and vm.kernel_names[k] == "DoBresen":
+					_kernel_move_done = vm.heap[pc] >> 1 == 0x24
+					break
+			guard += 1
+	return _kernel_move_done
+
 func kDoBresen(a: Array) -> int:
 	var mover = a[0]
 	var client = vm.get_prop(mover, _s.client)
 	var completed = false
 	var handle_count = _handles_move_count()
+	var sci1 = _kernel_moves_done()
+	if sci1:
+		_sp(client, "signal", _gp(client, "signal") & ~SIG_HIT_OBSTACLE)
 	var move_cnt = 1
 	var speed = 0
 	if handle_count:
@@ -1400,6 +1467,9 @@ func kDoBresen(a: Array) -> int:
 		var i2 = _gp(mover, "b-i2")
 		var di = _gp(mover, "b-di")
 		var org = [i1, i2, di]
+		if sci1 and _hp(mover, "xLast"):
+			_sp(mover, "xLast", cx)
+			_sp(mover, "yLast", cy)
 		# back up the client's properties, restored on a collision
 		var oi = vm.objects.get(client)
 		var nvars = oi.nvars if oi else 0
@@ -1440,7 +1510,13 @@ func kDoBresen(a: Array) -> int:
 		_sp(mover, "b-i1", i1)
 		_sp(mover, "b-i2", i2)
 		_sp(mover, "b-di", di)
-		# (SCI1 also sends moveDone here; SCI0's Motion doit does that itself)
+		# SCI1 ends the move here; SCI0's Motion doit does that itself
+		if sci1:
+			if handle_count:
+				_sp(mover, "b-moveCnt", move_cnt)
+			if cx == mx and cy == my:
+				vm.invoke(mover, _s.moveDone)
+			return vm.acc
 	if handle_count:
 		_sp(mover, "b-moveCnt", move_cnt)
 	return 1 if completed else 0
@@ -1597,7 +1673,8 @@ func _sorted_cast(list: int) -> Array:
 		out.append({"obj": o, "order": i, "view": vm.get_prop(o, _s.view),
 			"loop": _gp(o, "loop"), "cel": _gp(o, "cel"), "x": _gp(o, "x"), "y": _gp(o, "y"),
 			"z": _gp(o, "z") if _hp(o, "z") else 0, "priority": _gp(o, "priority"),
-			"signal": vm.get_prop(o, _s.signal), "rect": [], "show": false})
+			"signal": vm.get_prop(o, _s.signal), "rect": [], "show": false,
+			"palette": _gp(o, "palette") if _hp(o, "palette") else -1})
 		i += 1
 	out.sort_custom(func(p, q):
 		if p.y != q.y:
@@ -1667,7 +1744,7 @@ func kAnimate(a: Array) -> int:
 	for e in cast:
 		if not (e.signal & (SIG_NO_UPDATE | SIG_HIDDEN | SIG_ALWAYS_UPDATE)):
 			_sp(e.obj, "underBits", bits_save(e.rect, MASK_ALL))
-			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority)
+			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority, e.get("palette", -1))
 			e.show = true
 			e.signal &= ~SIG_REMOVE_VIEW
 	if old_pnv:
@@ -1725,7 +1802,7 @@ func _animate_update(cast: Array) -> void:
 			e.signal |= SIG_NO_UPDATE
 	for e in cast:
 		if e.signal & SIG_ALWAYS_UPDATE:
-			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority)
+			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority, e.get("palette", -1))
 			e.show = true
 			e.signal &= ~(SIG_STOP_UPDATE | SIG_VIEW_UPDATED | SIG_NO_UPDATE | SIG_FORCE_UPDATE)
 			if not (e.signal & SIG_IGNORE_ACTOR):
@@ -1740,7 +1817,7 @@ func _animate_update(cast: Array) -> void:
 				_sp(e.obj, "underBits", bits_save(e.rect, mask))
 	for e in cast:
 		if e.signal & SIG_NO_UPDATE and not (e.signal & SIG_HIDDEN):
-			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority)
+			draw_cel(e.view, e.loop, e.cel, e.rect, e.priority, e.get("palette", -1))
 			e.show = true
 			if not (e.signal & SIG_IGNORE_ACTOR):
 				_control_box(e.rect, e.priority)
@@ -1782,7 +1859,7 @@ func _add_to_pic(cast: Array) -> void:
 		if e.priority == -1:
 			e.priority = coord_to_priority(e.y)
 		e.rect = cel_rect(e.view, e.loop, e.cel, e.x, e.y, e.z)
-		draw_cel(e.view, e.loop, e.cel, e.rect, e.priority)
+		draw_cel(e.view, e.loop, e.cel, e.rect, e.priority, e.get("palette", -1))
 		if not (e.signal & SIG_IGNORE_ACTOR):
 			_control_box(e.rect, e.priority, e.get("control", 15))
 
