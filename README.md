@@ -13,7 +13,10 @@ Besides playing the games as they were, it can redraw pictures at 2x/4x with smo
 ## Running it
 
 1. Install [Godot 4.8](https://godotengine.org/download) or later (the standard build, not .NET).
-2. Clone this repository and open its folder in Godot (**Import** → select `project.godot`).
+2. Clone the repository and open its folder in Godot (**Import** → select `project.godot`):
+   ```
+   git clone https://github.com/tomimt/godot_agi_sci-interpreter.git
+   ```
 3. Press **F5** to run.
 4. Click **Select Game Folder** and choose the folder that holds the game's files.
 

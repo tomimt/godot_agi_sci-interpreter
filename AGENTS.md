@@ -26,7 +26,7 @@ GPL-3.0-or-later (`LICENSE`; copyright and third-party credits in `NOTICE`). Muc
 
 ## Environment
 
-- Engine: **Godot 4.7**, renderer **GL Compatibility** (`project.godot`). Use Godot 4 APIs only (`FileAccess`, `Image.create`, `PackedByteArray.decode_u16`, typed arrays, and so on).
+- Engine: **Godot 4.8**, renderer **GL Compatibility** (`project.godot`). Use Godot 4 APIs only (`FileAccess`, `Image.create`, `PackedByteArray.decode_u16`, typed arrays, and so on).
 - Main scene: `main.tscn`, a `Node2D` with `Main.gd` and a child `Renderer` (`Sprite2D` with `AGIPictureRenderer.gd`).
 - No build step, test suite, linter or CI. You check a change by running the project in the Godot editor (F5) and watching the Output panel; the code logs heavily with `print`/`printerr`.
 - Headless checks: `Godot_v4.7.2-stable_win64_console.exe --headless --path . -s some_script.gd` with a `SceneTree` script that creates `AGIResources` + `AGIInterpreter`, calls `tick()`/`push_key()` and saves `render_screen()` as an image. After adding a new `class_name`, run `--headless --editor --quit --path .` once to refresh the class cache, or the script may hang. Wrap runs in a timeout. To screenshot the real window, drop `--headless`, and `await RenderingServer.frame_post_draw` before `get_viewport().get_texture().get_image()`.
